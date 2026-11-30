@@ -20,6 +20,15 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.8
+
+- **Calendário na barra superior.** Clique na data e hora para abrir um calendário no estilo do macOS, com navegação entre meses e o dia de hoje em destaque.
+- **Notas rápidas.** Um novo ícone na barra superior abre um bloco com pendências do dia e anotações livres, salvas automaticamente.
+- **Configurações em janela.** As opções do Dock, da aparência, dos monitores e gerais ficam numa janela própria, no estilo dos Ajustes do macOS.
+- **Visual macOS nos menus.** Wi-Fi e Iniciar foram redesenhados com o mesmo estilo; no Vidro fosco, os popups acompanham a tonalidade da barra e do Dock.
+- **Ícones mais nítidos.** O Dock usa a resolução original dos ícones e busca a versão em alta resolução nos atalhos do Menu Iniciar. Na barra branca, os ícones ficam sem a sombra que os borrava.
+- **Windows 11.** Popups e Dock sem a faixa retangular do desfoque atrás dos cantos arredondados.
+
 ## Novidades da versão 1.4.7
 
 - **Bateria dos periféricos Bluetooth na barra superior.** Fone, mouse, teclado e controle de jogos aparecem com ícone e porcentagem quando o Windows informa a carga.
@@ -117,7 +126,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.7.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.8.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.

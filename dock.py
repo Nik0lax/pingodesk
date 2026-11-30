@@ -52,7 +52,10 @@ if _VENV_SITE.is_dir() and str(_VENV_SITE) not in sys.path:
 
     site.addsitedir(str(_VENV_SITE))
 
-from PySide6.QtCore import QDateTime, QEvent, QFileInfo, QLocale, QPoint, QPointF, QProcess, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer
+from PySide6.QtCore import (
+    QDateTime, QEasingCurve, QEvent, QFileInfo, QLocale, QParallelAnimationGroup,
+    QPoint, QPointF, QProcess, QPropertyAnimation, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer,
+)
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtGui import (
     QAction,
@@ -76,18 +79,23 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFileIconProvider,
     QGraphicsDropShadowEffect,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSlider,
+    QStyle,
+    QStyledItemDelegate,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -97,7 +105,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.7"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.8"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -105,6 +113,10 @@ TRAY_PREVIEW = FROZEN and "--tray-preview" in sys.argv
 SHELL_PROTOTYPE = "--shell-prototype" in sys.argv
 SHELL_PREVIEW = SHELL_PROTOTYPE and "--preview" in sys.argv
 DESKTOP_MODE = FROZEN or DEV_MODE or SHELL_PROTOTYPE
+WINDOWS_11_OR_LATER = sys.getwindowsversion().build >= 22000
+# No Windows 11, a janela auxiliar do DWM cria uma faixa retangular
+# visível através do painel arredondado. Use apenas a superfície Qt.
+DOCK_BLUR_SUPPORTED = not WINDOWS_11_OR_LATER
 # Instalado, a pasta do programa pode não ser gravável: configuração e log vão
 # para %APPDATA%\PingoDock. Em desenvolvimento, ficam na pasta do projeto.
 DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME if FROZEN else APP_DIR
@@ -975,6 +987,16 @@ _proto(user32.PrivateExtractIconsW, wintypes.UINT, wintypes.LPCWSTR, ctypes.c_in
 _proto(user32.DestroyIcon, wintypes.BOOL, wintypes.HICON)
 
 ICON_FILE_EXTS = (".exe", ".dll", ".ico", ".icl", ".cpl", ".scr")
+ENUM_RESOURCE_NAME = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMODULE, ctypes.c_void_p,
+                                       ctypes.c_void_p, wintypes.LPARAM)
+_proto(kernel32.LoadLibraryExW, wintypes.HMODULE, wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD)
+_proto(kernel32.FreeLibrary, wintypes.BOOL, wintypes.HMODULE)
+_proto(kernel32.EnumResourceNamesW, wintypes.BOOL, wintypes.HMODULE, ctypes.c_void_p,
+       ENUM_RESOURCE_NAME, wintypes.LPARAM)
+_proto(kernel32.FindResourceW, ctypes.c_void_p, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p)
+_proto(kernel32.SizeofResource, wintypes.DWORD, wintypes.HMODULE, ctypes.c_void_p)
+_proto(kernel32.LoadResource, ctypes.c_void_p, wintypes.HMODULE, ctypes.c_void_p)
+_proto(kernel32.LockResource, ctypes.c_void_p, ctypes.c_void_p)
 
 
 def installer_executable(path: str) -> bool:
@@ -1032,6 +1054,65 @@ def extract_icon_image(file: str, index: int, size: int) -> QImage:
 def extract_icon(file: str, index: int = 0, size: int = ICON_RES) -> QPixmap:
     """Ícone em alta resolução direto do .exe/.dll/.ico (sem a seta de atalho)."""
     return QPixmap.fromImage(extract_icon_image(file, index, size))
+
+
+def icon_resource(module, name, resource_type):
+    resource = kernel32.FindResourceW(module, name, resource_type)
+    if resource:
+        length = kernel32.SizeofResource(module, resource)
+        address = kernel32.LockResource(kernel32.LoadResource(module, resource))
+        if address and length:
+            return ctypes.string_at(address, length)
+    return b""
+
+
+def dock_icon_image(file, index, pixels):
+    """Use a resolução original do recurso, sem a ampliação do Windows."""
+    import struct
+
+    module = kernel32.LoadLibraryExW(os.path.abspath(file), None, 0x22)  # imagem e dados, sem execução
+    if not module:
+        return extract_icon_image(file, index, pixels)
+    try:
+        group = b""
+        if index < 0:
+            group = icon_resource(module, -index, 14)  # RT_GROUP_ICON
+        else:
+            current = 0
+
+            @ENUM_RESOURCE_NAME
+            def select_group(handle, resource_type, name, _parameter):
+                nonlocal current, group
+                if current == index:
+                    group = icon_resource(handle, name, resource_type)
+                    return False
+                current += 1
+                return True
+
+            kernel32.EnumResourceNamesW(module, 14, select_group, 0)
+
+        if len(group) >= 6:
+            count = min(struct.unpack_from("<H", group, 4)[0], (len(group) - 6) // 14)
+            entries = [struct.unpack_from("<BBBBHHIH", group, 6 + 14 * offset)
+                       for offset in range(count)]
+
+            def quality(entry):
+                width, height, _, _, _, depth, _, _ = entry
+                side = min(width or 256, height or 256)
+                return side < pixels, abs(side - pixels), -depth
+
+            for width, height, colors, reserved, planes, depth, _, resource_id in sorted(entries, key=quality):
+                data = icon_resource(module, resource_id, 3)  # RT_ICON
+                if not data:
+                    continue
+                header = struct.pack("<HHHBBBBHHII", 0, 1, 1, width, height, colors,
+                                     reserved, planes, depth, len(data), 22)
+                image = QImage.fromData(header + data, "ICO")
+                if not image.isNull():
+                    return image
+    finally:
+        kernel32.FreeLibrary(module)
+    return extract_icon_image(file, index, pixels)
 
 
 def points_to_folder(path: str, target: str) -> bool:
@@ -1157,6 +1238,44 @@ def packaged_icon_image(executable: str, launch_uri: str, px: int) -> QImage:
     return QImage()
 
 
+_START_MENU_ICONS: dict[str, list[tuple[str, int]]] | None = None
+
+
+def start_menu_icon_sources(exe: str) -> list[tuple[str, int]]:
+    """Ícones definidos nos atalhos do Menu Iniciar que abrem `exe` (lido uma vez)."""
+    global _START_MENU_ICONS
+    if _START_MENU_ICONS is None:
+        _START_MENU_ICONS = {}
+        for base in (os.environ.get("ProgramData"), os.environ.get("APPDATA")):
+            if not base:
+                continue
+            root = Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+            for directory, _, files in os.walk(root):
+                for name in files:
+                    if not name.lower().endswith(".lnk"):
+                        continue
+                    try:
+                        link_target, icon_file, icon_index = read_shortcut(os.path.join(directory, name))
+                    except Exception:
+                        continue
+                    if link_target and icon_file:
+                        source = (icon_file, icon_index)
+                        target_key = os.path.normcase(link_target)
+                        _START_MENU_ICONS.setdefault(target_key, []).append(source)
+                        _START_MENU_ICONS.setdefault(os.path.dirname(target_key) + os.sep, []).append(source)
+    exe = os.path.normcase(exe)
+    if exe in _START_MENU_ICONS:
+        return _START_MENU_ICONS[exe]
+    # Processos auxiliares (ex.: spacedeskServiceTray.exe) não têm atalho
+    # próprio: use o do programa instalado na mesma pasta. Pastas do Windows
+    # misturam programas diferentes e ficam de fora.
+    folder = os.path.dirname(exe) + os.sep
+    windows = os.path.normcase(os.environ.get("SystemRoot", r"C:\Windows")) + os.sep
+    if folder.startswith(windows):
+        return []
+    return _START_MENU_ICONS.get(folder, [])
+
+
 def load_icon(path: str, target: str, provider: QFileIconProvider, px: int,
               is_folder: bool = False, launch_uri: str = "") -> tuple[QPixmap, list[str]]:
     """Ícone com no máximo `px` pixels de lado: extrai em alta resolução e reduz
@@ -1172,7 +1291,7 @@ def load_icon(path: str, target: str, provider: QFileIconProvider, px: int,
             image = shell_item_icon_image(launch_uri)
         pm = QPixmap.fromImage(image)
     if pm.isNull():
-        pm = _load_icon_full(path, target, provider, is_folder, missing)
+        pm = _load_icon_full(path, target, provider, is_folder, missing, px)
     if pm.width() > px or pm.height() > px:
         pm = pm.scaled(px, px, Qt.AspectRatioMode.KeepAspectRatio,
                        Qt.TransformationMode.SmoothTransformation)
@@ -1180,7 +1299,7 @@ def load_icon(path: str, target: str, provider: QFileIconProvider, px: int,
 
 
 def _load_icon_full(path: str, target: str, provider: QFileIconProvider,
-                    is_folder: bool, missing: list[str]) -> QPixmap:
+                    is_folder: bool, missing: list[str], px: int) -> QPixmap:
     sources: list[tuple[str, int]] = []
     if path.lower().endswith(".lnk"):
         _, icon_file, icon_index = read_shortcut(path)
@@ -1193,13 +1312,25 @@ def _load_icon_full(path: str, target: str, provider: QFileIconProvider,
     if (target.lower().endswith(ICON_FILE_EXTS)
             or target.lower().endswith(".tmp") and installer_executable(target)):
         sources.append((target, 0))
+        # Executáveis com ícone pequeno (ex.: spacedesk, 32 px): o atalho do
+        # Menu Iniciar costuma apontar para um ícone em alta resolução.
+        if target.lower().endswith(".exe"):
+            sources.extend(source for source in start_menu_icon_sources(target)
+                           if source not in sources)
+    best = QPixmap()
     for file, index in sources:
         if os.path.exists(file):
-            pm = extract_icon(file, index)
-            if not pm.isNull():
+            pm = QPixmap.fromImage(dock_icon_image(file, index, px))
+            if pm.isNull():
+                continue
+            if min(pm.width(), pm.height()) >= px:
                 return pm
+            if best.isNull() or pm.width() > best.width():
+                best = pm
         elif is_network(file):
             missing.append(file)
+    if not best.isNull():
+        return best
     # Pastas, documentos etc.: ícone do sistema (do alvo, para não vir com a seta).
     target_ok = bool(target) and os.path.exists(target)
     if target and not target_ok and is_network(target):
@@ -1466,6 +1597,18 @@ PANEL_RADIUS = 18
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
 
 
+def paint_dock_surface(painter, rect, palette, *, blurred=False):
+    path = QPainterPath()
+    path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), PANEL_RADIUS, PANEL_RADIUS)
+    painter.fillPath(path, palette["panel_blur" if blurred else "panel"])
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+    gradient.setColorAt(0, palette["grad_top"])
+    gradient.setColorAt(1, palette["grad_bottom"])
+    painter.fillPath(path, gradient)
+    painter.setPen(QPen(palette["border"], 1))
+    painter.drawPath(path)
+
+
 class BlurBehind(QWidget):
     """Janela vazia logo atrás do painel, do tamanho exato dele: o Windows desfoca
     o que está por trás dela, e o painel do dock é desenhado por cima. (Aplicar o
@@ -1622,6 +1765,20 @@ class DockGroup:
             if not it.transient and (not it.fixed or it.is_trash)
         ]
         save_config(self.cfg)
+
+    def show_settings(self, page=None):
+        window = getattr(self, "settings_window", None)
+        if window is None:
+            window = self.settings_window = SettingsWindow(self)
+            window.destroyed.connect(lambda: setattr(self, "settings_window", None))
+        elif page is None:
+            window.rebuild()
+        if page:
+            window.show_page(page)
+        window.show()
+        window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+        window.raise_()
+        window.activateWindow()
 
     def show_welcome(self):
         if self.welcome is None:
@@ -2158,11 +2315,164 @@ def current_user_sid():
         kernel32.CloseHandle(token)
 
 
-class StartLauncher(QWidget):
+POPUP_COLORS = {
+    "transparent": ("#272a31", 194, "#636a75", "#f4f5f7", "#525864", "#d0d9e7"),
+    "black": ("#141414", 255, "#3a3a3a", "#f4f5f7", "#434343", "#dadada"),
+    "white": ("#ffffff", 255, "#d5d9e0", "#252a32", "#dde1e7", "#67748a"),
+    "glass": ("#343943", 157, "#717784", "#f4f5f7", "#646b79", "#d8e0ed"),
+}
+
+
+class BarPopup(QWidget):
+    corner_radius = 10
+
+    def __init__(self, parent, flags):
+        super().__init__(parent, flags | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.surface = "transparent"
+        self.frost = None
+
+    def apply_surface(self, surface):
+        self.surface = surface
+        self.sync_frost()
+        self.update()
+
+    def sync_frost(self):
+        # No Windows 11 o desfoque do DWM sai retangular (cantos retos atrás do
+        # popup arredondado), como no dock: fica só a superfície translúcida.
+        if self.surface == "glass" and self.isVisible() and DOCK_BLUR_SUPPORTED:
+            if self.frost is None:
+                self.frost = BlurBehind(radius=self.corner_radius)
+            self.frost.place(self.geometry(), int(self.winId()))
+        elif self.frost is not None:
+            self.frost.hide()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.disable_native_frame()
+        self.sync_frost()
+
+    def paint_glass(self):
+        """Mesma tinta do vidro fosco da barra superior e do dock: grafite, brilho
+        em degradê e borda clara. Sem desfoque por trás (Windows 11), o fundo cobre
+        mais para o texto da área de trabalho não atravessar o popup."""
+        palette = THEMES["dark"]
+        blurred = self.frost is not None and self.frost.isVisible()
+        base = QColor(palette["panel_blur" if blurred else "panel"])
+        if not blurred:
+            base.setAlpha(196)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self.corner_radius, self.corner_radius)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillPath(path, base)
+        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        gradient.setColorAt(0, palette["grad_top"])
+        gradient.setColorAt(0.18, palette["grad_bottom"])
+        gradient.setColorAt(1, palette["grad_bottom"])
+        painter.fillPath(path, gradient)
+        painter.setPen(QPen(palette["border"], 1))
+        painter.drawPath(path)
+
+    def disable_native_frame(self):
+        """O DWM do Windows 11 desenha sombra e cantos retos em popups que recebem
+        foco do teclado (ex.: campos de texto); a superfície arredondada é só nossa."""
+        hwnd = int(self.winId())
+        dwm = ctypes.windll.dwmapi
+        for attribute, value in ((2, 1),    # DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED
+                                 (33, 1),   # DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND
+                                 (34, -2)): # DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE
+            data = ctypes.c_int(value)
+            dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(data), ctypes.sizeof(data))
+
+    def hideEvent(self, event):
+        if self.frost is not None:
+            self.frost.close()
+            self.frost.deleteLater()
+            self.frost = None
+        super().hideEvent(event)
+
+    def paintEvent(self, _event):
+        if self.surface == "glass":
+            self.paint_glass()
+            return
+        background, alpha, border, *_ = POPUP_COLORS[self.surface]
+        color = QColor(background)
+        color.setAlpha(alpha)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(color)
+        painter.setPen(QPen(QColor(border), 1))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
+                                self.corner_radius, self.corner_radius)
+
+
+def panel_control_colors(light):
+    if light:
+        return ("rgba(20, 29, 45, 14)", "rgba(20, 29, 45, 27)", "rgba(20, 29, 45, 42)")
+    return ("rgba(255, 255, 255, 26)", "rgba(255, 255, 255, 44)", "rgba(255, 255, 255, 60)")
+
+
+def panel_scrollbar_style(light):
+    color = "28, 34, 45" if light else "255, 255, 255"
+    return f"""
+        QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px 0; }}
+        QScrollBar::handle:vertical {{
+            background: rgba({color}, 105); border-radius: 3px; margin: 0 2px; min-height: 24px;
+        }}
+        QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{
+            background: rgba({color}, 155);
+        }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+    """
+
+
+class StartAppTree(QTreeWidget):
+    def drawBranches(self, painter, rect, index):
+        if not index.data(Qt.UserRole + 1) or not self.model().hasChildren(index):
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        color = QColor(Qt.white) if self.selectionModel().isSelected(index) else self.palette().color(QPalette.Text)
+        color.setAlpha(190)
+        painter.setPen(QPen(color, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = rect.right() - self.indentation() / 2, rect.center().y()
+        path = QPainterPath()
+        if self.isExpanded(index):
+            path.moveTo(x - 3, y - 1.5)
+            path.lineTo(x, y + 1.5)
+            path.lineTo(x + 3, y - 1.5)
+        else:
+            path.moveTo(x - 1.5, y - 3)
+            path.lineTo(x + 1.5, y)
+            path.lineTo(x - 1.5, y + 3)
+        painter.drawPath(path)
+        painter.restore()
+
+
+class StartAccountButton(QToolButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = self.palette().color(QPalette.ButtonText)
+        ink.setAlpha(155)
+        painter.setPen(QPen(ink, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 15, self.height() / 2
+        arrow = QPainterPath(QPointF(x - 1.5, y - 3))
+        arrow.lineTo(x + 1.5, y)
+        arrow.lineTo(x - 1.5, y + 3)
+        painter.drawPath(arrow)
+
+
+class StartLauncher(BarPopup):
     MAX_CACHED_ICONS = 48
+    corner_radius = 14
 
     def __init__(self, dock):
-        super().__init__(dock, Qt.Popup | Qt.FramelessWindowHint)
+        super().__init__(dock, Qt.Popup)
         self.dock = dock
         self.setWindowTitle("Iniciar — Pingo Dock")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -2171,25 +2481,37 @@ class StartLauncher(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Buscar aplicativos")
         self.search.setAccessibleName("Buscar aplicativos")
-        self.apps = QTreeWidget()
+        self.search_icon_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
+        self.clear_search = self.search.addAction(QIcon(), QLineEdit.TrailingPosition)
+        self.clear_search.setText("Limpar busca")
+        self.clear_search.setVisible(False)
+        self.clear_search.triggered.connect(self.search.clear)
+        self.search.textChanged.connect(lambda text: self.clear_search.setVisible(bool(text)))
+        self.list_title = QLabel("Aplicativos")
+        self.list_title.setObjectName("startListTitle")
+        self.apps = StartAppTree()
         self.apps.setHeaderHidden(True)
         self.apps.setRootIsDecorated(False)
         self.apps.setExpandsOnDoubleClick(False)
         self.apps.setUniformRowHeights(True)
         self.apps.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.apps.setIconSize(QSize(22, 22))
+        self.apps.setIconSize(QSize(20, 20))
         self.apps.setIndentation(19)
         self.apps.setAccessibleName("Aplicativos do menu Iniciar")
-        self.status = QLabel()
+        self.status = QLabel(alignment=Qt.AlignCenter)
         self.account_name = os.environ.get("USERNAME") or "Conta"
         self.account_photo = QPixmap()
-        self.account = QToolButton()
+        self.account = StartAccountButton()
+        self.account.setObjectName("startAccount")
         self.account.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self.account.setFixedSize(161, 32)
-        self.account.setIconSize(QSize(24, 24))
+        self.account.setFixedSize(196, 38)
+        self.account.setIconSize(QSize(26, 26))
         self.account.clicked.connect(lambda: self.open_location("ms-settings:yourinfo"))
-        footer = QHBoxLayout()
-        footer.setSpacing(3)
+        footer_panel = QWidget()
+        footer_panel.setObjectName("startFooter")
+        footer = QHBoxLayout(footer_panel)
+        footer.setContentsMargins(0, 7, 0, 0)
+        footer.setSpacing(2)
         footer.addWidget(self.account)
         footer.addStretch()
         self.footer_icons = []
@@ -2198,11 +2520,20 @@ class StartLauncher(QWidget):
         if not SHELL_PROTOTYPE:
             self.add_footer_button(footer, "Menu do Windows", "\ue782", self.open_windows_start)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(13, 13, 13, 11)
+        layout.setContentsMargins(12, 12, 12, 8)
+        layout.setSpacing(5)
         layout.addWidget(self.search)
+        layout.addWidget(self.list_title)
         layout.addWidget(self.apps, 1)
         layout.addWidget(self.status)
-        layout.addLayout(footer)
+        layout.addWidget(footer_panel)
+        self.open_animation = QParallelAnimationGroup(self)
+        self.open_position = QPropertyAnimation(self, b"pos")
+        self.open_opacity = QPropertyAnimation(self, b"windowOpacity")
+        for animation, duration in ((self.open_position, 175), (self.open_opacity, 125)):
+            animation.setDuration(duration)
+            animation.setEasingCurve(QEasingCurve.OutCubic)
+            self.open_animation.addAnimation(animation)
         self.search.textChanged.connect(self.filter_apps)
         self.search.returnPressed.connect(self.select_search_result)
         self.apps.itemActivated.connect(self.activate_entry)
@@ -2282,39 +2613,98 @@ class StartLauncher(QWidget):
         return list(entries.values())
 
     def apply_theme(self):
-        if self.dock.theme_name == "light":
-            surface, border, text, muted, control, hover = (
-                "#f5f5f8", "#c9cbd3", "#22252c", "#606675", "#e7e9ef", "#d9e3f4",
-            )
-        else:
-            surface, border, text, muted, control, hover = (
-                "#272a31", "#4d525e", "#f4f5f7", "#aeb7c7", "#333841", "#424e62",
-            )
+        light = self.dock.theme_name == "light"
+        self.surface = "white" if light else "glass"
+        _, _, border, text, _, _ = POPUP_COLORS[self.surface]
+        muted = "#555e6d" if light else "#b9c1ce"
+        control, hover, pressed = panel_control_colors(light)
         self.section_color = QColor(muted)
-        self.surface_color, self.border_color = QColor(surface), QColor(border)
         self.footer_color = QColor(text)
         palette = self.apps.palette()
         palette.setColor(QPalette.Text, QColor(text))
         palette.setColor(QPalette.WindowText, QColor(text))
         self.apps.setPalette(palette)
+        search_palette = self.search.palette()
+        search_palette.setColor(QPalette.PlaceholderText, QColor(muted))
+        self.search.setPalette(search_palette)
+        ink = QColor(text)
+        rule = f"rgba({ink.red()}, {ink.green()}, {ink.blue()}, 45)"
+        caption = f"rgba({ink.red()}, {ink.green()}, {ink.blue()}, 140)"
         self.setStyleSheet(f"""
             QLineEdit, QTreeWidget, QLabel, QToolButton {{ color: {text}; font-size: 10pt; }}
-            QLineEdit {{ background: {control}; border: 1px solid {border}; border-radius: 8px; padding: 9px 11px; }}
+            QLineEdit {{
+                background: {control}; border: 1px solid transparent; border-radius: 10px;
+                padding: 7px 8px; font-size: 12pt;
+                selection-color: white; selection-background-color: {MAC_BLUE};
+            }}
+            QLineEdit:focus {{ border-color: rgba(10, 132, 255, 150); }}
+            QLabel#startListTitle {{
+                color: {caption}; font-size: 8.5pt; font-weight: 600; padding: 6px 8px 0;
+            }}
             QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
-            QTreeWidget::item {{ height: 34px; padding: 0 7px; border-radius: 6px; }}
-            QTreeWidget::item:hover, QTreeWidget::item:selected {{ background: {hover}; color: {text}; }}
-            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px 1px; }}
-            QScrollBar::handle:vertical {{ background: {border}; min-height: 20px; border-radius: 3px; }}
-            QScrollBar::handle:vertical:hover {{ background: {muted}; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+            QTreeWidget::item {{ height: 30px; padding: 0 6px; border-radius: 6px; }}
+            QTreeWidget::item:hover {{ background: {hover}; color: {text}; }}
+            QTreeWidget::item:selected {{ background: {MAC_BLUE}; color: white; }}
+            {panel_scrollbar_style(light)}
             QLabel {{ color: {muted}; padding: 6px; }}
-            QToolButton {{ background: {control}; border: 0; border-radius: 6px; padding: 6px 9px; }}
+            QWidget#startFooter {{ border-top: 1px solid {rule}; }}
+            QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; }}
             QToolButton:hover {{ background: {hover}; }}
-            QToolButton[footerIcon="true"] {{ background: transparent; padding: 0; }}
+            QToolButton:pressed {{ background: {pressed}; }}
+            QToolButton:focus {{ border-color: rgba(10, 132, 255, 150); }}
+            QToolButton[footerIcon="true"] {{ background: transparent; padding: 0; border-radius: 15px; }}
             QToolButton[footerIcon="true"]:hover {{ background: {hover}; }}
+            QToolButton#startAccount {{
+                border-radius: 8px; padding: 4px 24px 4px 4px; font-weight: 600;
+            }}
         """)
+        self.search_icon_action.setIcon(self.search_icon(QColor(muted)))
+        self.clear_search.setIcon(self.footer_icon("\ue711", 16))
         self.refresh_footer()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.frost is not None and self.frost.isVisible():
+            self.frost.move(self.pos())
+
+    @staticmethod
+    def search_icon(color):
+        icon = QIcon()
+        for scale in (1, 1.25, 1.5, 2, 3):
+            size = round(16 * scale)
+            pixmap = QPixmap(size, size)
+            pixmap.setDevicePixelRatio(scale)
+            pixmap.fill(Qt.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(QPen(color, 1.6, Qt.SolidLine, Qt.RoundCap))
+            painter.drawEllipse(QRectF(2.6, 2.6, 7.8, 7.8))
+            painter.drawLine(QPointF(9.4, 9.4), QPointF(13.5, 13.5))
+            painter.end()
+            icon.addPixmap(pixmap)
+        return icon
+
+    def create_submenu(self):
+        light = self.dock.theme_name == "light"
+        surface, _, border, text, _, _ = POPUP_COLORS["white" if light else "transparent"]
+        if not light:
+            palette = self.dock.pal
+            surface = f"rgba{palette['label_bg'].getRgb()}"
+            border = f"rgba{palette['label_border'].getRgb()}"
+            text = palette["label_text"].name()
+        menu = QMenu(self)
+        menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+        menu.setAttribute(Qt.WA_TranslucentBackground)
+        menu.setStyleSheet(f"""
+            QMenu {{
+                color: {text}; background: {surface}; border: 1px solid {border};
+                border-radius: 9px; padding: 5px; font-size: 10pt;
+            }}
+            QMenu::item {{ padding: 5px 13px; border-radius: 5px; }}
+            QMenu::item:selected {{ color: white; background: {MAC_BLUE}; }}
+            QMenu::separator {{ background: {border}; height: 1px; margin: 3px 6px; }}
+        """)
+        return menu
 
     def footer_icon(self, glyph, size):
         pixmap = QPixmap(size, size)
@@ -2333,23 +2723,27 @@ class StartLauncher(QWidget):
             button.setIcon(self.footer_icon(glyph, 18))
         self.account.setAccessibleName(self.account_name)
         self.account.setToolTip(self.account_name)
-        text_width = self.account.width() - self.account.iconSize().width() - 24
-        self.account.setText(QFontMetrics(self.account.font()).elidedText(
-            self.account_name, Qt.ElideRight, text_width
+        text_width = self.account.width() - self.account.iconSize().width() - 43
+        self.account.setText("  " + QFontMetrics(self.account.font()).elidedText(
+            self.account_name, Qt.ElideRight, text_width - 8
         ))
-        if self.account_photo.isNull():
-            self.account.setIcon(self.footer_icon("\ue77b", 24))
-            return
-        avatar = QPixmap(48, 48)
+        avatar = QPixmap(56, 56)
         avatar.fill(Qt.transparent)
-        cropped = self.account_photo.scaled(48, 48, Qt.KeepAspectRatioByExpanding,
-                                            Qt.SmoothTransformation)
         painter = QPainter(avatar)
         painter.setRenderHint(QPainter.Antialiasing)
         clip = QPainterPath()
-        clip.addEllipse(QRectF(0, 0, 48, 48))
+        clip.addEllipse(QRectF(0, 0, 56, 56))
         painter.setClipPath(clip)
-        painter.drawPixmap((48 - cropped.width()) // 2, (48 - cropped.height()) // 2, cropped)
+        if self.account_photo.isNull():
+            background = QColor(self.footer_color)
+            background.setAlpha(31)
+            painter.fillRect(avatar.rect(), background)
+            glyph = self.footer_icon("\ue77b", 32).pixmap(32, 32)
+            painter.drawPixmap(12, 12, glyph)
+        else:
+            cropped = self.account_photo.scaled(56, 56, Qt.KeepAspectRatioByExpanding,
+                                                Qt.SmoothTransformation)
+            painter.drawPixmap((56 - cropped.width()) // 2, (56 - cropped.height()) // 2, cropped)
         painter.end()
         self.account.setIcon(QIcon(avatar))
 
@@ -2371,12 +2765,28 @@ class StartLauncher(QWidget):
     def open_at(self, anchor):
         screen = self.dock.screen_ref.geometry()
         self.apply_theme()
-        self.resize(min(420, screen.width()), min(494, max(150, anchor.y() - screen.top() - 10)))
+        self.resize(min(416, screen.width()), min(518, max(150, anchor.y() - screen.top() - 10)))
         x = min(max(screen.left(), anchor.x() - self.width() // 2), screen.right() - self.width() + 1)
-        self.move(x, max(screen.top(), anchor.y() - self.height() - 8))
-        self.search.clear()
+        position = QPoint(x, max(screen.top(), anchor.y() - self.height() - 8))
+        enabled = wintypes.BOOL()
+        animations = bool(user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0) and enabled.value)
+        self.open_animation.stop()
+        with QSignalBlocker(self.search):
+            self.search.clear()
+        self.clear_search.setVisible(False)
+        self.apps.setAnimated(False)
         self.filter_apps()
+        self.apps.setAnimated(animations)
+        start = QPoint(position.x(), min(position.y() + 7, screen.bottom() + 1 - self.height()))
+        self.move(start if animations else position)
+        self.setWindowOpacity(0.56 if animations else 1)
         self.show()
+        if animations:
+            self.open_position.setStartValue(start)
+            self.open_position.setEndValue(position)
+            self.open_opacity.setStartValue(0.56)
+            self.open_opacity.setEndValue(1.0)
+            self.open_animation.start()
         self.search.setFocus()
         self.decorate_visible()
         if self.catalog.state() == QProcess.NotRunning and time.monotonic() - self.catalog_loaded_at > 60:
@@ -2459,6 +2869,7 @@ class StartLauncher(QWidget):
     def filter_apps(self, _text=None, *, preserve_scroll=False):
         self.catalog_refresh.stop()
         query = " ".join(self.search_key(self.search.text()).split())
+        self.list_title.setText("Resultados da busca" if query else "Aplicativos")
         scroll = self.apps.verticalScrollBar()
         previous = scroll.value() if preserve_scroll else 0
         selected = self.apps.currentItem()
@@ -2662,8 +3073,7 @@ class StartLauncher(QWidget):
             return
 
         self.apps.setCurrentItem(item)
-        menu = QMenu(self)
-        menu.setStyleSheet(self.dock.pal["menu"])
+        menu = self.create_submenu()
         run_as_admin = menu.addAction("Executar como administrador")
         name = item.text(0)
         selected = menu.exec(self.apps.viewport().mapToGlobal(point))
@@ -2713,14 +3123,14 @@ class StartLauncher(QWidget):
 
     def open_power_menu(self):
         button = self.power_button
-        menu = QMenu(self)
-        menu.setStyleSheet(self.dock.pal["menu"])
+        menu = self.create_submenu()
         menu.addAction("Bloquear", lambda: self.power_action(None))
         menu.addSeparator()
         menu.addAction("Desligar", lambda: self.power_action("/s"))
         menu.addAction("Reiniciar", lambda: self.power_action("/r"))
         anchor = button.mapToGlobal(QPoint(0, 0))
         menu.exec(anchor - QPoint(0, menu.sizeHint().height() + 4))
+        menu.deleteLater()
 
     def power_action(self, operation):
         self.close()
@@ -2753,19 +3163,13 @@ class StartLauncher(QWidget):
         return super().eventFilter(watched, event)
 
     def hideEvent(self, event):
+        self.open_animation.stop()
+        self.setWindowOpacity(1)
         self.dock.menu_open = False
         for item in self.decorated_items.values():
             item.setIcon(0, self.generic_icon)
         self.decorated_items.clear()
         super().hideEvent(event)
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(self.surface_color)
-        painter.setPen(QPen(self.border_color, 1))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 13, 13)
-
 
 class Dock(QWidget):
     def __init__(self, group: DockGroup | None = None, screen=None) -> None:
@@ -2793,7 +3197,7 @@ class Dock(QWidget):
         self.pressed_pixmap: QPixmap | None = None  # versão escurecida, só durante o clique
 
         self.theme_name = self.resolve_theme()
-        self.blur: BlurBehind | None = BlurBehind() if self.cfg["blur"] else None
+        self.blur: BlurBehind | None = BlurBehind() if DOCK_BLUR_SUPPORTED and self.cfg["blur"] else None
         self.forced: str | None = None    # atalho de teclado: "show", "hide" ou None
         self.hotkey_ok: bool | None = None
         self.focus_hotkey_ok = False
@@ -3284,7 +3688,10 @@ class Dock(QWidget):
         existing = {item.path.casefold(): item for item in self.items if item.transient}
         paths = {}
         grouped = {}
+        own_pid = os.getpid()
         for hwnd, pid, name in windows:
+            if pid == own_pid:
+                continue  # janelas do próprio Pingo Dock (Configurações, boas-vindas)
             ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
             if ex_style & WS_EX_LAYERED and ex_style & 0x20:  # WS_EX_TRANSPARENT
                 continue
@@ -3444,16 +3851,8 @@ class Dock(QWidget):
         panel, rects = self.layout()
 
         pal = self.pal
-        # painel "de vidro" (mais transparente quando há desfoque atrás)
-        path = QPainterPath()
-        path.addRoundedRect(panel.adjusted(0.5, 0.5, -0.5, -0.5), PANEL_RADIUS, PANEL_RADIUS)
-        p.fillPath(path, pal["panel_blur"] if self.blur is not None else pal["panel"])
-        grad = QLinearGradient(panel.topLeft(), panel.bottomLeft())
-        grad.setColorAt(0, pal["grad_top"])
-        grad.setColorAt(1, pal["grad_bottom"])
-        p.fillPath(path, grad)
-        p.setPen(QPen(pal["border"], 1))
-        p.drawPath(path)
+        blurred = self.blur is not None and self.blur.blur_on
+        paint_dock_surface(p, panel, pal, blurred=blurred)
 
         # destaque do ícone que vai receber os arquivos arrastados
         if self.drop_hint is not None and self.drop_hint[0] < len(rects):
@@ -3800,7 +4199,7 @@ class Dock(QWidget):
 
     def apply_option(self, key: str, value) -> None:
         if key == "blur":
-            if value and self.blur is None:
+            if value and DOCK_BLUR_SUPPORTED and self.blur is None:
                 self.blur = BlurBehind()
             elif not value and self.blur is not None:
                 self.blur.close()
@@ -3897,76 +4296,7 @@ class Dock(QWidget):
         if not any(it.is_trash for it in self.items):
             add.addAction("Adicionar Lixeira", self.add_trash)
 
-        settings = menu.addMenu("Configurações do Dock")
-        size_menu = settings.addMenu("Tamanho dos ícones")
-        size_menu.setStyleSheet(style)
-        group = QActionGroup(size_menu)
-        for label, size in ICON_SIZES.items():
-            act = QAction(label, size_menu, checkable=True, checked=self.cfg["icon_size"] == size)
-            act.triggered.connect(lambda _=False, s=size: self.set_option("icon_size", s))
-            group.addAction(act)
-            size_menu.addAction(act)
-
-        magnify = settings.addAction("Ampliação")
-        magnify.setCheckable(True)
-        magnify.setChecked(self.cfg["magnify"])
-        magnify.toggled.connect(lambda on: self.set_option("magnify", on))
-
-        autohide = settings.addAction("Ocultar automaticamente")
-        autohide.setCheckable(True)
-        autohide.setChecked(self.cfg["autohide"])
-        autohide.toggled.connect(lambda on: self.set_option("autohide", on))
-
-        look_menu = settings.addMenu("Aparência")
-        look_menu.setStyleSheet(style)
-        look_group = QActionGroup(look_menu)
-        for label, value in (("Automática (igual ao Windows)", "auto"), ("Escura", "dark"), ("Clara", "light")):
-            act = QAction(label, look_menu, checkable=True, checked=self.cfg.get("theme", "auto") == value)
-            act.triggered.connect(lambda _=False, v=value: self.set_option("theme", v))
-            look_group.addAction(act)
-            look_menu.addAction(act)
-        look_menu.addSeparator()
-        blur = look_menu.addAction("Fundo desfocado")
-        blur.setCheckable(True)
-        blur.setChecked(self.blur is not None)
-        blur.toggled.connect(lambda on: self.set_option("blur", on))
-        if self.group.top_bar is not None:
-            self.group.top_bar.add_surface_menu(settings, style)
-
-        displays = settings.addMenu("Monitores")
-        dock_screens = displays.addMenu("Dock")
-        bar_screens = displays.addMenu("Barra superior") if self.group.top_bar is not None else None
-        if bar_screens is not None:
-            bar_choices = QActionGroup(bar_screens)
-            automatic = bar_screens.addAction("Tela principal automática")
-            automatic.setCheckable(True)
-            automatic.setChecked(not self.cfg.get("top_bar_monitor"))
-            bar_choices.addAction(automatic)
-            automatic.triggered.connect(lambda: self.group.set_top_bar_monitor(None))
-        for number, screen in enumerate(QGuiApplication.screens(), 1):
-            label = f"Monitor {number}"
-            if screen.model().strip():
-                label += f" · {screen.model().strip()}"
-            if screen is QGuiApplication.primaryScreen():
-                label += " (principal)"
-            key = screen_preference_key(screen)
-            action = dock_screens.addAction(label)
-            action.setCheckable(True)
-            action.setChecked(self.group.dock_on_screen(screen))
-            action.toggled.connect(lambda enabled, monitor=key: self.group.set_dock_monitor(monitor, enabled))
-            if bar_screens is not None:
-                target = bar_screens.addAction(label)
-                target.setCheckable(True)
-                target.setChecked(self.cfg.get("top_bar_monitor") == key)
-                bar_choices.addAction(target)
-                target.triggered.connect(lambda _checked=False, monitor=key: self.group.set_top_bar_monitor(monitor))
-
-        startup = settings.addAction("Iniciar com o Windows")
-        startup.setCheckable(True)
-        startup.setEnabled(not (DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE))
-        if not (DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE):
-            startup.setChecked(startup_enabled())
-            startup.toggled.connect(set_startup)
+        menu.addAction("Configurações do Pingo Dock…", self.group.show_settings)
 
         menu.addSeparator()
         lead = self.group.leader or self  # atalho e atualizações ficam com o dock principal
@@ -4033,6 +4363,424 @@ class Dock(QWidget):
             self.open_with(self.items[hint[0]], paths)
         e.acceptProposedAction()
         self.update()
+
+
+class SegmentedControl(QWidget):
+    """Seletor segmentado do macOS: trilho cinza e o item escolhido em destaque."""
+
+    def __init__(self, options, current, on_change):
+        super().__init__()
+        self.options = list(options)  # [(rótulo, valor)]
+        self.current = current
+        self.on_change = on_change
+        self.light = False
+        self.hover = None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        metrics = self.fontMetrics()
+        self.setFixedSize(sum(metrics.horizontalAdvance(label) + 26 for label, _ in self.options) + 4, 28)
+        self.setAccessibleName(", ".join(label for label, _ in self.options))
+
+    def segments(self):
+        metrics = self.fontMetrics()
+        widths = [metrics.horizontalAdvance(label) + 26 for label, _ in self.options]
+        scale = (self.width() - 4) / sum(widths)
+        x = 2.0
+        for width in widths:
+            yield QRectF(x, 2, width * scale, self.height() - 4)
+            x += width * scale
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = QColor("#1d1d1f" if self.light else "#f5f5f7")
+        track = QColor(0, 0, 0, 18) if self.light else QColor(255, 255, 255, 26)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+        for index, (rect, (label, value)) in enumerate(zip(self.segments(), self.options)):
+            if value == self.current:
+                painter.setBrush(QColor("#ffffff") if self.light else QColor(255, 255, 255, 62))
+                painter.setPen(QPen(QColor(0, 0, 0, 25), 0.8) if self.light else Qt.NoPen)
+                painter.drawRoundedRect(rect, 5.5, 5.5)
+            elif self.hover == index:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(0, 0, 0, 10) if self.light else QColor(255, 255, 255, 14))
+                painter.drawRoundedRect(rect, 5.5, 5.5)
+            font = QFont(self.font())
+            font.setWeight(QFont.DemiBold if value == self.current else QFont.Normal)
+            painter.setFont(font)
+            painter.setPen(ink)
+            painter.drawText(rect, Qt.AlignCenter, label)
+        if self.hasFocus():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(MAC_BLUE), 1.2))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6), 7, 7)
+
+    def index_at(self, pos):
+        return next((i for i, rect in enumerate(self.segments()) if rect.contains(pos)), None)
+
+    def mouseMoveEvent(self, event):
+        hover = self.index_at(event.position())
+        if hover != self.hover:
+            self.hover = hover
+            self.update()
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+
+    def choose(self, index):
+        value = self.options[index][1]
+        if value != self.current:
+            self.current = value
+            self.update()
+            self.on_change(value)
+
+    def mousePressEvent(self, event):
+        index = self.index_at(event.position())
+        if index is not None:
+            self.choose(index)
+
+    def keyPressEvent(self, event):
+        values = [value for _, value in self.options]
+        index = values.index(self.current) if self.current in values else 0
+        if event.key() == Qt.Key_Left and index > 0:
+            self.choose(index - 1)
+        elif event.key() == Qt.Key_Right and index < len(values) - 1:
+            self.choose(index + 1)
+        else:
+            super().keyPressEvent(event)
+
+
+class SettingsSidebarItem(QPushButton):
+    """Item da barra lateral: ícone em quadrado colorido, como nos Ajustes do macOS."""
+
+    def __init__(self, label, glyph, color):
+        super().__init__(label)
+        self.glyph = glyph
+        self.color = QColor(color)
+        self.light = False
+        self.setCheckable(True)
+        self.setAutoExclusive(True)
+        self.setFixedHeight(32)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        selected = self.isChecked()
+        if selected or self.underMouse():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(MAC_BLUE) if selected else
+                             QColor(0, 0, 0, 14) if self.light else QColor(255, 255, 255, 18))
+            painter.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        square = QRectF(8, (self.height() - 20) / 2, 20, 20)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.color)
+        painter.drawRoundedRect(square, 5, 5)
+        font = QFont("Segoe MDL2 Assets")
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor("#ffffff"))
+        painter.drawText(square, Qt.AlignCenter, self.glyph)
+        painter.setFont(self.font())
+        painter.setPen(QColor("#ffffff") if selected else QColor("#1d1d1f" if self.light else "#f5f5f7"))
+        painter.drawText(QRectF(36, 0, self.width() - 40, self.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                         self.text())
+
+
+class SettingsWindow(QWidget):
+    """Configurações do Pingo Dock em janela, no estilo dos Ajustes do macOS.
+    Pertence ao grupo (não a um dock) para sobreviver quando os docks são recriados."""
+
+    def __init__(self, group):
+        super().__init__(None, Qt.Window)
+        self.group = group
+        self.setWindowTitle(f"Configurações — {APP_TITLE}")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.resize(720, 500)
+        self.setMinimumSize(620, 420)
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName("settingsSidebar")
+        self.sidebar.setFixedWidth(200)
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(10, 14, 10, 10)
+        side.setSpacing(2)
+        brand = QLabel(APP_TITLE)
+        brand.setObjectName("settingsBrand")
+        side.addWidget(brand)
+        side.addSpacing(8)
+        self.content = QScrollArea()
+        self.content.setWidgetResizable(True)
+        self.content.setFrameShape(QScrollArea.NoFrame)
+        self.content.setObjectName("settingsContent")
+        self.pages = {}
+        self.sidebar_items = []
+        for key, label, glyph, color in (
+            ("dock", "Dock", "", "#0a84ff"),
+            ("appearance", "Aparência", "", "#8e5cf7"),
+            ("displays", "Monitores", "", "#30b0c7"),
+            ("general", "Geral", "", "#8e8e93"),
+        ):
+            item = SettingsSidebarItem(label, glyph, color)
+            item.clicked.connect(lambda _=False, page=key: self.show_page(page))
+            side.addWidget(item)
+            self.sidebar_items.append((key, item))
+        side.addStretch()
+        version = QLabel(f"Versão {APP_VERSION}")
+        version.setObjectName("settingsCaption")
+        side.addWidget(version)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.sidebar)
+        layout.addWidget(self.content, 1)
+        self.current_page = "dock"
+        self.rebuild()
+
+    # ---- estado e estilo --------------------------------------------------
+    @property
+    def dock(self):
+        return self.group.leader
+
+    def light(self):
+        return self.dock is not None and self.dock.theme_name == "light"
+
+    def apply_style(self):
+        light = self.light()
+        window = "#ececec" if light else "#1e1e1e"
+        sidebar = "#e3e3e6" if light else "#2a2a2c"
+        card = "#ffffff" if light else "#2c2c2e"
+        text = "#1d1d1f" if light else "#f5f5f7"
+        caption = "#6e6e73" if light else "#98989d"
+        line = "rgba(0, 0, 0, 22)" if light else "rgba(255, 255, 255, 20)"
+        self.setStyleSheet(f"""
+            SettingsWindow {{ background: {window}; }}
+            QWidget {{ color: {text}; font-size: 10pt; }}
+            QWidget#settingsSidebar {{ background: {sidebar}; border-right: 1px solid {line}; }}
+            QScrollArea#settingsContent, QWidget#settingsPage {{ background: {window}; }}
+            QLabel#settingsBrand {{ font-size: 11pt; font-weight: 600; padding: 2px 8px; }}
+            QLabel#settingsTitle {{ font-size: 15pt; font-weight: 600; }}
+            QLabel#settingsCaption {{ color: {caption}; font-size: 8.5pt; padding: 0 8px; }}
+            QLabel#settingsSection {{ color: {caption}; font-size: 8.5pt; font-weight: 600; padding: 6px 10px 0; }}
+            QWidget#settingsCard {{ background: {card}; border: 1px solid {line}; border-radius: 10px; }}
+            QWidget#settingsRule {{ background: {line}; }}
+            QPushButton#settingsButton {{
+                background: {"#ffffff" if light else "rgba(255,255,255,30)"}; border: 1px solid {line};
+                border-radius: 6px; padding: 4px 12px;
+            }}
+            QPushButton#settingsButton:hover {{ background: {"#f2f2f4" if light else "rgba(255,255,255,44)"}; }}
+            QPushButton#settingsButton:disabled {{ color: {caption}; }}
+            {panel_scrollbar_style(light)}
+        """)
+        for _, item in self.sidebar_items:
+            item.light = light
+            item.update()
+        if self.dock is not None:
+            dark_title = wintypes.BOOL(not light)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(self.winId()), 20, ctypes.byref(dark_title),
+                                                       ctypes.sizeof(dark_title))
+
+    def rebuild(self):
+        """Recria as páginas a partir da configuração atual (ex.: monitor conectado)."""
+        self.apply_style()
+        self.show_page(self.current_page)
+
+    def show_page(self, key):
+        self.current_page = key
+        for name, item in self.sidebar_items:
+            item.setChecked(name == key)
+        page = QWidget()
+        page.setObjectName("settingsPage")
+        self.page_layout = QVBoxLayout(page)
+        self.page_layout.setContentsMargins(26, 20, 26, 20)
+        self.page_layout.setSpacing(8)
+        title = QLabel(dict((k, i.text()) for k, i in self.sidebar_items)[key])
+        title.setObjectName("settingsTitle")
+        self.page_layout.addWidget(title)
+        self.page_layout.addSpacing(6)
+        getattr(self, f"page_{key}")()
+        self.page_layout.addStretch()
+        self.content.setWidget(page)
+
+    # ---- blocos de construção ---------------------------------------------
+    def card(self, section=None, note=None):
+        if section:
+            label = QLabel(section)
+            label.setObjectName("settingsSection")
+            self.page_layout.addWidget(label)
+        card = QWidget()
+        card.setObjectName("settingsCard")
+        card.setAttribute(Qt.WA_StyledBackground)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 2, 14, 2)
+        layout.setSpacing(0)
+        self.page_layout.addWidget(card)
+        if note:
+            hint = QLabel(note)
+            hint.setObjectName("settingsCaption")
+            hint.setWordWrap(True)
+            self.page_layout.addWidget(hint)
+        self.page_layout.addSpacing(8)
+        return layout
+
+    def row(self, card, label, control, detail=None):
+        if card.count():
+            rule = QWidget()
+            rule.setObjectName("settingsRule")
+            rule.setAttribute(Qt.WA_StyledBackground)
+            rule.setFixedHeight(1)
+            card.addWidget(rule)
+        row = QWidget()
+        row.setMinimumHeight(44)
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 6, 0, 6)
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        text.addWidget(QLabel(label))
+        if detail:
+            sub = QLabel(detail)
+            sub.setObjectName("settingsCaption")
+            sub.setStyleSheet("padding: 0;")
+            sub.setWordWrap(True)
+            text.addWidget(sub)
+        line.addLayout(text, 1)
+        line.addWidget(control, 0, Qt.AlignVCenter)
+        card.addWidget(row)
+        return control
+
+    def switch(self, checked, on_toggle, enabled=True):
+        control = WifiRadioButton()
+        control.active = bool(checked)
+        control.setEnabled(enabled)
+        control.setCursor(Qt.PointingHandCursor)
+        palette = control.palette()
+        palette.setColor(QPalette.ButtonText, QColor("#1d1d1f" if self.light() else "#f5f5f7"))
+        control.setPalette(palette)
+
+        def toggle():
+            control.active = not control.active
+            control.update()
+            on_toggle(control.active)
+
+        control.clicked.connect(toggle)
+        return control
+
+    def segmented(self, options, current, on_change):
+        control = SegmentedControl(options, current, on_change)
+        control.light = self.light()
+        return control
+
+    def button(self, label, action, enabled=True):
+        control = QPushButton(label)
+        control.setObjectName("settingsButton")
+        control.setCursor(Qt.PointingHandCursor)
+        control.setEnabled(enabled)
+        control.clicked.connect(action)
+        return control
+
+    def set_option(self, key, value):
+        if self.dock is not None:
+            self.dock.set_option(key, value)
+        if key == "theme":
+            QTimer.singleShot(0, self.rebuild)
+
+    # ---- páginas ----------------------------------------------------------
+    def page_dock(self):
+        cfg = self.group.cfg
+        card = self.card()
+        self.row(card, "Tamanho dos ícones", self.segmented(
+            list(ICON_SIZES.items()), cfg["icon_size"], lambda v: self.set_option("icon_size", v)))
+        self.row(card, "Ampliação", self.switch(cfg["magnify"], lambda on: self.set_option("magnify", on)),
+                 "Aumenta os ícones quando o mouse passa por cima.")
+        self.row(card, "Ocultar automaticamente",
+                 self.switch(cfg["autohide"], lambda on: self.set_option("autohide", on)),
+                 "O Dock aparece ao levar o mouse até a borda da tela.")
+        card = self.card("Itens")
+        self.row(card, "Adicionar aplicativo", self.button("Escolher…", self.pick_apps))
+        has_trash = any(item.is_trash for item in self.group.items)
+        self.row(card, "Lixeira no Dock", self.button("Adicionar", self.add_trash, enabled=not has_trash))
+
+    def pick_apps(self):
+        if self.dock is not None:
+            self.dock.pick_apps()
+
+    def add_trash(self):
+        if self.dock is not None:
+            self.dock.add_trash()
+        self.rebuild()
+
+    def page_appearance(self):
+        cfg = self.group.cfg
+        card = self.card()
+        self.row(card, "Tema", self.segmented(
+            (("Automático", "auto"), ("Claro", "light"), ("Escuro", "dark")),
+            cfg.get("theme", "auto"), lambda v: self.set_option("theme", v)))
+        blur_on = self.dock is not None and self.dock.blur is not None
+        self.row(card, "Fundo desfocado",
+                 self.switch(blur_on, lambda on: self.set_option("blur", on), DOCK_BLUR_SUPPORTED),
+                 None if DOCK_BLUR_SUPPORTED else "Indisponível no Windows 11.")
+        bar = self.group.top_bar
+        if bar is not None:
+            card = self.card("Barra superior")
+            self.row(card, "Estilo", self.segmented(
+                [(label, value) for value, label in TOP_BAR_SURFACES], bar.surface, bar.set_surface))
+
+    def screen_label(self, number, screen):
+        label = f"Monitor {number}"
+        if screen.model().strip():
+            label += f" · {screen.model().strip()}"
+        if screen is QGuiApplication.primaryScreen():
+            label += " (principal)"
+        return label
+
+    def page_displays(self):
+        screens = QGuiApplication.screens()
+        card = self.card("Mostrar o Dock em", "A mudança recria o Dock nas telas escolhidas.")
+        for number, screen in enumerate(screens, 1):
+            key = screen_preference_key(screen)
+            self.row(card, self.screen_label(number, screen), self.switch(
+                self.group.dock_on_screen(screen),
+                lambda on, monitor=key: self.group.set_dock_monitor(monitor, on)))
+        if self.group.top_bar is not None:
+            card = self.card("Barra superior", "Automática acompanha a tela principal do Windows.")
+            options = [("Automática", None)] + [(f"Monitor {n}", screen_preference_key(s))
+                                                for n, s in enumerate(screens, 1)]
+            self.row(card, "Tela", self.segmented(options, self.group.cfg.get("top_bar_monitor") or None,
+                                                  self.group.set_top_bar_monitor))
+
+    def page_general(self):
+        lead = self.dock
+        card = self.card()
+        managed = DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE
+        self.row(card, "Iniciar com o Windows",
+                 self.switch(not managed and startup_enabled(), set_startup, enabled=not managed),
+                 "Indisponível na prévia de desenvolvimento." if managed else None)
+        card = self.card("Atalhos de teclado")
+        hide = QLabel(self.group.cfg["hotkey"] if lead is None or lead.hotkey_ok else "Indisponível")
+        hide.setObjectName("settingsCaption")
+        self.row(card, "Ocultar o Dock", hide)
+        focus = QLabel(DOCK_FOCUS_SHORTCUT if lead is None or lead.focus_hotkey_ok else "Indisponível")
+        focus.setObjectName("settingsCaption")
+        self.row(card, "Navegar pelo Dock", focus)
+        card = self.card("Ajuda e atualizações")
+        self.row(card, "Como usar o Pingo Dock", self.button("Abrir", self.group.show_welcome))
+        if lead is not None and lead.update_info:
+            self.row(card, f"Versão {lead.update_info['version']} disponível",
+                     self.button("Atualizar…", lead.start_update))
+        elif lead is not None and update_source(self.group.cfg):
+            self.row(card, "Atualizações", self.button("Procurar", lambda: lead.check_updates(manual=True)))
+
+
+def pingo_icon() -> QIcon:
+    """Ícone do Pingo Dock para as janelas próprias (Configurações, boas-vindas)."""
+    if FROZEN:
+        icon = QFileIconProvider().icon(QFileInfo(sys.executable))
+        if not icon.isNull():
+            return icon
+    return QIcon(str(APP_DIR / "installer" / "pingodock.ico"))
 
 
 def selftest() -> int:
@@ -4115,8 +4863,29 @@ def status_ink(widget, alpha=255):
     return ink
 
 
+def glyph_is_dark(pixmap):
+    """Se o glifo foi desenhado com tinta escura (barra branca)."""
+    image = pixmap.toImage()
+    for y in range(image.height()):
+        for x in range(image.width()):
+            color = image.pixelColor(x, y)
+            if color.alpha() > 200:
+                return color.lightness() < 128
+    return False
+
+
 def status_icon_with_shadow(pixmap, strength=1.0):
     size = pixmap.deviceIndependentSize().toSize()
+    if glyph_is_dark(pixmap):
+        # Na barra branca a sombra escura deslocada borra o glifo escuro:
+        # mantém só o glifo, na mesma posição e tamanho da versão com sombra.
+        plain = QPixmap((size + QSize(2, 2)) * 2)
+        plain.setDevicePixelRatio(2)
+        plain.fill(Qt.transparent)
+        painter = QPainter(plain)
+        painter.drawPixmap(QPointF(1, 0.5), pixmap)
+        painter.end()
+        return QIcon(plain)
     mask = pixmap.copy()
     painter = QPainter(mask)
     painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
@@ -4155,11 +4924,15 @@ class NetworkSymbol(QToolButton):
         self.clicked.connect(self.open_connections)
         self.percent = None
         self.connected = False
+        self.popup = NetworkPopup(self) if WINDOWS_11_OR_LATER and not SHELL_PROTOTYPE else None
         self.flyout_timer = QTimer(self, interval=15, timeout=self.anchor_connections)
         self.flyout_deadline = 0.0
         self.previous_foreground = None
 
     def open_connections(self):
+        if self.popup is not None:
+            self.popup.toggle()
+            return
         if SHELL_PROTOTYPE:
             try:
                 os.startfile("ms-settings:network-wifi")
@@ -4274,54 +5047,1084 @@ def system_volume(new_level=None):
             ole32.CoUninitialize()
 
 
-POPUP_COLORS = {
-    "transparent": ("#272a31", 194, "#636a75", "#f4f5f7", "#525864", "#d0d9e7"),
-    "black": ("#141414", 255, "#3a3a3a", "#f4f5f7", "#434343", "#dadada"),
-    "white": ("#ffffff", 255, "#d5d9e0", "#252a32", "#dde1e7", "#67748a"),
-    "glass": ("#343943", 157, "#717784", "#f4f5f7", "#646b79", "#d8e0ed"),
-}
+wlanapi = ctypes.WinDLL("wlanapi")
+_proto(wlanapi.WlanOpenHandle, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+       ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.HANDLE))
+_proto(wlanapi.WlanEnumInterfaces, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       ctypes.POINTER(ctypes.c_void_p))
+_proto(wlanapi.WlanScan, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+_proto(wlanapi.WlanFreeMemory, None, ctypes.c_void_p)
+_proto(wlanapi.WlanCloseHandle, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p)
+_proto(wlanapi.WlanGetAvailableNetworkList, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+_proto(wlanapi.WlanConnect, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       ctypes.c_void_p, ctypes.c_void_p)
+_proto(wlanapi.WlanSaveTemporaryProfile, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, ctypes.c_void_p)
+_proto(wlanapi.WlanGetProfileList, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+_proto(wlanapi.WlanDeleteProfile, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.LPCWSTR, ctypes.c_void_p)
+_proto(wlanapi.WlanQueryInterface, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+       ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+_proto(wlanapi.WlanSetInterface, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p)
+WLAN_RADIO_STATE_OPCODE = 4
+WLAN_RADIO_ON, WLAN_RADIO_OFF = 1, 2
 
 
-class BarPopup(QWidget):
-    def __init__(self, parent, flags):
-        super().__init__(parent, flags | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.surface = "transparent"
-        self.frost = None
+class WlanInterfaceInfo(ctypes.Structure):
+    _fields_ = [("guid", ctypes.c_ubyte * 16), ("description", wintypes.WCHAR * 256),
+                ("state", wintypes.DWORD)]
 
-    def apply_surface(self, surface):
-        self.surface = surface
-        self.sync_frost()
-        self.update()
 
-    def sync_frost(self):
-        if self.surface == "glass" and self.isVisible():
-            if self.frost is None:
-                self.frost = BlurBehind(radius=10)
-            self.frost.place(self.geometry(), int(self.winId()))
-        elif self.frost is not None:
-            self.frost.hide()
+class WlanAvailableNetwork(ctypes.Structure):
+    _fields_ = [("profile", wintypes.WCHAR * 256), ("ssid_size", wintypes.DWORD),
+                ("ssid", ctypes.c_ubyte * 32), ("bss_type", wintypes.DWORD),
+                ("bssid_count", wintypes.DWORD), ("connectable", wintypes.BOOL),
+                ("reason", wintypes.DWORD), ("phy_count", wintypes.DWORD),
+                ("phy_types", wintypes.DWORD * 8), ("more_phy_types", wintypes.BOOL),
+                ("signal", wintypes.DWORD), ("secured", wintypes.BOOL),
+                ("authentication", wintypes.DWORD), ("cipher", wintypes.DWORD),
+                ("flags", wintypes.DWORD), ("reserved", wintypes.DWORD)]
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        self.sync_frost()
 
-    def hideEvent(self, event):
-        if self.frost is not None:
-            self.frost.close()
-            self.frost.deleteLater()
-            self.frost = None
-        super().hideEvent(event)
+class WlanConnectionParameters(ctypes.Structure):
+    _fields_ = [("mode", wintypes.DWORD), ("profile", wintypes.LPCWSTR),
+                ("ssid", ctypes.c_void_p), ("bssids", ctypes.c_void_p),
+                ("bss_type", wintypes.DWORD), ("flags", wintypes.DWORD)]
 
-    def paintEvent(self, _event):
-        background, alpha, border, *_ = POPUP_COLORS[self.surface]
-        color = QColor(background)
-        color.setAlpha(alpha)
+
+class WlanProfileInfo(ctypes.Structure):
+    _fields_ = [("name", wintypes.WCHAR * 256), ("flags", wintypes.DWORD)]
+
+
+class WlanPhyRadioState(ctypes.Structure):
+    _fields_ = [("index", wintypes.DWORD), ("software", wintypes.DWORD),
+                ("hardware", wintypes.DWORD)]
+
+
+def open_wlan():
+    version, handle = wintypes.DWORD(), wintypes.HANDLE()
+    if wlanapi.WlanOpenHandle(2, None, ctypes.byref(version), ctypes.byref(handle)):
+        return None
+    return handle
+
+
+def wlan_interfaces(handle):
+    entries = ctypes.c_void_p()
+    if wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(entries)):
+        return []
+    try:
+        return [bytes(interface.guid) for interface in wlan_entries(entries, WlanInterfaceInfo)]
+    finally:
+        wlanapi.WlanFreeMemory(entries)
+
+
+def wlan_entries(entries, entry_type):
+    count = wintypes.DWORD.from_address(entries.value).value
+    offset = 2 * ctypes.sizeof(wintypes.DWORD)
+    return (entry_type * count).from_address(entries.value + offset)
+
+
+def available_wifi_details():
+    handle = open_wlan()
+    if not handle:
+        return {}
+    networks = {}
+    try:
+        for guid in wlan_interfaces(handle):
+            entries = ctypes.c_void_p()
+            if wlanapi.WlanGetAvailableNetworkList(handle, guid, 0, None, ctypes.byref(entries)):
+                continue
+            try:
+                for entry in wlan_entries(entries, WlanAvailableNetwork):
+                    if not entry.ssid_size or not entry.connectable:
+                        continue
+                    ssid = bytes(entry.ssid[:entry.ssid_size])
+                    name = ssid.decode("utf-8", errors="replace")
+                    previous = networks.get(name)
+                    if previous is None or (bool(entry.profile), entry.signal) > (bool(previous[2]), previous[5]):
+                        networks[name] = (guid, ssid, entry.profile, entry.authentication,
+                                          entry.cipher, entry.signal, bool(entry.secured))
+            finally:
+                wlanapi.WlanFreeMemory(entries)
+    finally:
+        wlanapi.WlanCloseHandle(handle, None)
+    return networks
+
+
+def saved_wifi_profiles():
+    handle = open_wlan()
+    if not handle:
+        return {}
+    profiles = {}
+    try:
+        for guid in wlan_interfaces(handle):
+            entries = ctypes.c_void_p()
+            if wlanapi.WlanGetProfileList(handle, guid, None, ctypes.byref(entries)):
+                continue
+            try:
+                for entry in wlan_entries(entries, WlanProfileInfo):
+                    profiles.setdefault(entry.name, {})[guid] = bool(entry.flags & 1)
+            finally:
+                wlanapi.WlanFreeMemory(entries)
+    finally:
+        wlanapi.WlanCloseHandle(handle, None)
+    return profiles
+
+
+def wifi_radio_state(enable=None):
+    handle = open_wlan()
+    if not handle:
+        return None, False
+    states = []
+    changed = True
+    try:
+        for guid in wlan_interfaces(handle):
+            entries = ctypes.c_void_p()
+            size = wintypes.DWORD()
+            if wlanapi.WlanQueryInterface(handle, guid, WLAN_RADIO_STATE_OPCODE, None,
+                                          ctypes.byref(size), ctypes.byref(entries), None):
+                continue
+            try:
+                offset = ctypes.sizeof(wintypes.DWORD)
+                entry_size = ctypes.sizeof(WlanPhyRadioState)
+                if size.value < offset:
+                    continue
+                count = min(wintypes.DWORD.from_address(entries.value).value,
+                            (size.value - offset) // entry_size, 64)
+                radios = (WlanPhyRadioState * count).from_address(entries.value + offset)
+                for radio in radios:
+                    states.append(radio.software == WLAN_RADIO_ON and radio.hardware == WLAN_RADIO_ON)
+                    if enable is not None:
+                        setting = WlanPhyRadioState(radio.index, WLAN_RADIO_ON if enable else WLAN_RADIO_OFF, 0)
+                        changed &= not wlanapi.WlanSetInterface(
+                            handle, guid, WLAN_RADIO_STATE_OPCODE, entry_size, ctypes.byref(setting), None
+                        )
+            finally:
+                wlanapi.WlanFreeMemory(entries)
+    finally:
+        wlanapi.WlanCloseHandle(handle, None)
+    return (any(states) if states else None), bool(states) and changed
+
+
+def temporary_wifi_profile(name, ssid, authentication, cipher, password, automatic, hidden=False):
+    from xml.sax.saxutils import escape
+
+    mode = "auto" if automatic else "manual"
+    non_broadcast = "<nonBroadcast>true</nonBroadcast>" if hidden else ""
+    key = ""
+    if password:
+        raw_key = authentication != "WPA3SAE" and re.fullmatch(r"[0-9a-fA-F]{64}", password)
+        key_type = "networkKey" if raw_key else "passPhrase"
+        key = (f"<sharedKey><keyType>{key_type}</keyType><protected>false</protected>"
+               f"<keyMaterial>{escape(password)}</keyMaterial></sharedKey>")
+    return (
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">'
+        f"<name>{escape(name)}</name><SSIDConfig><SSID><hex>{ssid.hex().upper()}</hex>"
+        f"</SSID>{non_broadcast}</SSIDConfig><connectionType>ESS</connectionType><connectionMode>{mode}</connectionMode>"
+        f"<MSM><security><authEncryption><authentication>{authentication}</authentication>"
+        f"<encryption>{cipher}</encryption><useOneX>false</useOneX></authEncryption>"
+        f"{key}</security></MSM></WLANProfile>"
+    )
+
+
+def request_wifi_scan():
+    handle = open_wlan()
+    if not handle:
+        return None
+    pending = False
+    try:
+        for guid in wlan_interfaces(handle):
+            pending |= wlanapi.WlanScan(handle, guid, None, None, None) == 0
+        return handle if pending else None
+    finally:
+        if not pending:
+            wlanapi.WlanCloseHandle(handle, None)
+
+
+MAC_BLUE = "#0a84ff"
+
+
+def draw_wifi_glyph(painter, center, scale, color, level=100, dim=None):
+    """Glifo de Wi-Fi (três arcos e ponto) centrado em `center`; `scale` 1 ≈ 14 px."""
+    painter.save()
+    painter.translate(center.x() - 7 * scale, center.y() - 6 * scale)
+    painter.scale(scale, scale)
+    faded = dim if dim is not None else QColor(color.red(), color.green(), color.blue(), 80)
+    for radius, threshold in ((3.6, 1), (6.6, 40), (9.6, 70)):
+        painter.setPen(QPen(color if level >= threshold else faded, 1.7, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(QRectF(7 - radius, 11 - radius, 2 * radius, 2 * radius), 45 * 16, 90 * 16)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(color)
+    painter.drawEllipse(QPointF(7, 11), 1.35, 1.35)
+    painter.restore()
+
+
+def draw_lock_glyph(painter, center, color):
+    painter.save()
+    painter.setPen(QPen(color, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    painter.setBrush(Qt.NoBrush)
+    x, y = center.x(), center.y()
+    shackle = QPainterPath(QPointF(x - 2.8, y - 0.5))
+    shackle.lineTo(x - 2.8, y - 3)
+    shackle.arcTo(QRectF(x - 2.8, y - 5.8, 5.6, 5.6), 180, -180)
+    shackle.lineTo(x + 2.8, y - 0.5)
+    painter.drawPath(shackle)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(color)
+    painter.drawRoundedRect(QRectF(x - 4.2, y - 0.8, 8.4, 6.4), 1.4, 1.4)
+    painter.restore()
+
+
+class WifiNetworkDelegate(QStyledItemDelegate):
+    """Linha no estilo do menu de Wi-Fi do macOS: círculo com o sinal, nome e cadeado."""
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 36)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = QColor(POPUP_COLORS[self.popup.surface][3])
+        rect = QRectF(option.rect)
+        if option.state & (QStyle.State_MouseOver | QStyle.State_Selected):
+            hover = QColor(ink)
+            hover.setAlpha(30)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(hover)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 7, 7)
+        level = index.data(Qt.UserRole + 2)
+        level = 100 if level is None or level < 0 else level
+        circle = QRectF(rect.left() + 6, rect.center().y() - 13, 26, 26)
+        disc = QColor(ink)
+        disc.setAlpha(38)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(disc)
+        painter.drawEllipse(circle)
+        faded = QColor(ink)
+        faded.setAlpha(70)
+        draw_wifi_glyph(painter, circle.center(), 0.95, ink, level, faded)
+        painter.setPen(ink)
+        painter.setFont(option.font)
+        text_rect = rect.adjusted(42, 0, -30, 0)
+        name = painter.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight,
+                                                int(text_rect.width()))
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, name)
+        if index.data(Qt.UserRole + 1):
+            lock = QColor(ink)
+            lock.setAlpha(150)
+            draw_lock_glyph(painter, QPointF(rect.right() - 15, rect.center().y()), lock)
+        painter.restore()
+
+
+class WifiConnectedRow(QWidget):
+    """Rede conectada: círculo azul com o glifo branco, como no macOS."""
+
+    def __init__(self):
+        super().__init__()
+        self.name = ""
+        self.ink = QColor("#ffffff")
+        self.setFixedHeight(38)
+
+    def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setBrush(color)
-        painter.setPen(QPen(QColor(border), 1))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
+        circle = QRectF(6, self.height() / 2 - 13, 26, 26)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(MAC_BLUE))
+        painter.drawEllipse(circle)
+        draw_wifi_glyph(painter, circle.center(), 0.95, QColor("#ffffff"))
+        font = QFont(self.font())
+        font.setPointSizeF(10)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        painter.setPen(self.ink)
+        rect = QRectF(42, 0, self.width() - 42, self.height())
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(self.name, Qt.ElideRight, int(rect.width())))
+
+
+class WifiRefreshButton(QPushButton):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(26, 26)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = self.palette().color(QPalette.ButtonText)
+        if self.underMouse() and self.isEnabled():
+            hover = QColor(ink)
+            hover.setAlpha(30)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(hover)
+            painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
+        painter.setOpacity(1 if self.isEnabled() else 0.4)
+        painter.setPen(QPen(ink, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        c = QRectF(self.rect()).center()
+        painter.drawArc(QRectF(c.x() - 6, c.y() - 6, 12, 12), 60 * 16, 290 * 16)
+        tip = QPointF(c.x() + 3, c.y() - 5.2)
+        head = QPainterPath(QPointF(tip.x() - 3.6, tip.y() - 2.2))
+        head.lineTo(tip)
+        head.lineTo(tip.x() - 1.2, tip.y() + 3.4)
+        painter.drawPath(head)
+
+
+class WifiRadioButton(QPushButton):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(38, 24)
+        self.active = False
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = self.palette().color(QPalette.ButtonText)
+        track = QColor(MAC_BLUE) if self.active else QColor(ink)
+        if not self.active:
+            track.setAlpha(70 if self.underMouse() else 50)
+        painter.setOpacity(0.48 if not self.isEnabled() else 0.82 if self.isDown() else 1)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(QRectF(2, 3, 34, 18), 9, 9)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(QRectF(19 if self.active else 3.5, 4.5, 15, 15))
+        if self.hasFocus():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(MAC_BLUE), 1))
+            painter.drawRoundedRect(QRectF(0.5, 1.5, 37, 21), 10.5, 10.5)
+
+
+class WifiCheckBox(QCheckBox):
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        return QSize(28 + metrics.horizontalAdvance(self.text()), max(26, metrics.height() + 6))
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def hitButton(self, position):
+        return self.rect().contains(position)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = self.palette().color(QPalette.WindowText)
+        outline = QColor(ink)
+        outline.setAlpha(155 if self.underMouse() else 100)
+        fill = QColor(MAC_BLUE) if self.isChecked() else QColor(ink)
+        if not self.isChecked():
+            fill.setAlpha(26 if self.underMouse() else 14)
+        painter.setOpacity(1 if self.isEnabled() else 0.48)
+        indicator = QRectF(3, (self.height() - 16) / 2, 16, 16)
+        painter.setBrush(fill)
+        painter.setPen(Qt.NoPen if self.isChecked() else QPen(outline, 1))
+        painter.drawRoundedRect(indicator, 4, 4)
+        if self.isChecked():
+            tick = QPainterPath(QPointF(indicator.left() + 4, indicator.top() + 8))
+            tick.lineTo(indicator.left() + 7, indicator.top() + 11)
+            tick.lineTo(indicator.left() + 12, indicator.top() + 5)
+            painter.setPen(QPen(Qt.white, 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(tick)
+        if self.hasFocus():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#55aaff"), 1))
+            painter.drawRoundedRect(indicator.adjusted(-2, -2, 2, 2), 6, 6)
+        painter.setPen(ink)
+        painter.drawText(QRect(27, 0, max(0, self.width() - 27), self.height()),
+                         Qt.AlignLeft | Qt.AlignVCenter, self.text())
+
+
+class WifiSecuritySelector(QPushButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = self.palette().color(QPalette.ButtonText)
+        painter.setOpacity(0.75 if self.isEnabled() else 0.4)
+        painter.setPen(QPen(ink, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 17, self.height() / 2
+        arrow = QPainterPath(QPointF(x - 4, y - 2))
+        arrow.lineTo(x, y + 2)
+        arrow.lineTo(x + 4, y - 2)
+        painter.drawPath(arrow)
+
+
+class NetworkPopup(BarPopup):
+    corner_radius = 14
+
+    def __init__(self, button):
+        super().__init__(button, Qt.Popup)
+        self.button = button
+        self.setWindowTitle("Redes Wi-Fi — Pingo Dock")
+        self.setFixedSize(320, 430)
+        self.connected_ssids = set()
+        self.available_networks = {}
+        self.network_details = {}
+        self.scan_handle = None
+        self.connection_attempt = None
+        self.hidden_join = False
+        self.saved_profiles = {}
+        self.forget_pending = None
+        title = QLabel("Wi-Fi")
+        title.setObjectName("wifiTitle")
+        self.connection = QLabel()
+        self.connection.setTextFormat(Qt.PlainText)
+        self.connection.setWordWrap(True)
+        self.connection.setObjectName("wifiSection")
+        self.connected_row = WifiConnectedRow()
+        self.status = QLabel()
+        self.status.setObjectName("wifiSection")
+        self.refresh = WifiRefreshButton()
+        self.refresh.setAccessibleName("Atualizar redes")
+        self.refresh.setToolTip("Atualizar redes")
+        self.refresh.clicked.connect(self.refresh_networks)
+        self.radio = WifiRadioButton()
+        self.radio_state = None
+        self.radio.clicked.connect(self.toggle_radio)
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        header.addWidget(title, 1)
+        header.addWidget(self.refresh)
+        header.addWidget(self.radio)
+        self.networks = QTreeWidget()
+        self.networks.setColumnCount(1)
+        self.networks.setItemDelegate(WifiNetworkDelegate(self))
+        self.networks.setMouseTracking(True)
+        self.networks.setIndentation(0)
+        self.networks.setHeaderHidden(True)
+        self.networks.setRootIsDecorated(False)
+        self.networks.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.networks.setAccessibleName("Redes Wi-Fi disponíveis")
+        self.networks.currentItemChanged.connect(self.update_join_form)
+        self.networks.itemActivated.connect(self.activate_network)
+        self.join_form = QWidget()
+        form = QVBoxLayout(self.join_form)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.ssid_input = QLineEdit()
+        self.ssid_input.setPlaceholderText("Nome exato da rede (SSID)")
+        self.ssid_input.setAccessibleName("Nome da rede oculta")
+        self.security = WifiSecuritySelector()
+        self.security.setObjectName("wifiSecurity")
+        self.security.setAccessibleName("Segurança da rede oculta")
+        self.security_options = QWidget()
+        security_options = QVBoxLayout(self.security_options)
+        security_options.setContentsMargins(0, 0, 0, 0)
+        security_title = QLabel("Segurança da rede oculta")
+        security_title.setObjectName("wifiPageTitle")
+        security_options.addWidget(security_title)
+        self.security_choice = ("WPA2PSK", "AES")
+        for label, options in (
+            ("WPA2 Personal", ("WPA2PSK", "AES")),
+            ("WPA3 Personal", ("WPA3SAE", "AES")),
+            ("WPA Personal", ("WPAPSK", "TKIP")),
+            ("Rede aberta", ("open", "none")),
+        ):
+            choice = QPushButton(label)
+            choice.setObjectName("wifiSecurityOption")
+            choice.setCheckable(True)
+            choice.setAutoExclusive(True)
+            choice.setChecked(options == self.security_choice)
+            choice.clicked.connect(lambda _checked=False, title=label, value=options:
+                                   self.select_security(title, value))
+            security_options.addWidget(choice)
+        security_options.addStretch()
+        self.security.setText("WPA2 Personal")
+        self.security.clicked.connect(self.open_security_options)
+        self.security_options.hide()
+        self.join_status = QLabel()
+        self.join_status.setObjectName("wifiPageTitle")
+        self.join_status.setWordWrap(True)
+        self.join_status.setTextFormat(Qt.PlainText)
+        self.password = QLineEdit()
+        self.password.setAccessibleName("Senha da rede Wi-Fi")
+        self.password.setPlaceholderText("Senha da rede")
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setMaxLength(64)
+        self.password.returnPressed.connect(self.join_network)
+        self.reveal_password = WifiCheckBox("Mostrar senha")
+        self.reveal_password.toggled.connect(
+            lambda checked: self.password.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
+        )
+        self.auto_connect = WifiCheckBox("Conectar automaticamente")
+        self.join_button = QPushButton("Conectar")
+        self.join_button.setProperty("wifiAction", "primary")
+        self.join_button.clicked.connect(self.join_network)
+        form.addWidget(self.join_status)
+        form.addWidget(self.ssid_input)
+        form.addWidget(self.security)
+        form.addWidget(self.password)
+        form.addWidget(self.reveal_password)
+        form.addWidget(self.auto_connect)
+        form.addWidget(self.join_button)
+        form.addStretch()
+        self.join_form.hide()
+        self.profile_page = QWidget()
+        profiles = QVBoxLayout(self.profile_page)
+        profiles.setContentsMargins(0, 0, 0, 0)
+        self.profile_status = QLabel("Redes conhecidas")
+        self.profile_status.setObjectName("wifiPageTitle")
+        self.profile_status.setTextFormat(Qt.PlainText)
+        self.profile_status.setWordWrap(True)
+        self.profile_list = QTreeWidget()
+        self.profile_list.setHeaderHidden(True)
+        self.profile_list.setRootIsDecorated(False)
+        self.profile_list.setAccessibleName("Redes Wi-Fi conhecidas")
+        self.profile_list.currentItemChanged.connect(self.select_profile)
+        self.forget = QPushButton("Esquecer rede")
+        self.forget.setProperty("wifiAction", "destructive")
+        self.forget.clicked.connect(self.forget_profile)
+        self.forget.setEnabled(False)
+        profiles.addWidget(self.profile_status)
+        profiles.addWidget(self.profile_list, 1)
+        profiles.addWidget(self.forget)
+        self.profile_page.hide()
+        def rule():
+            line = QWidget()
+            line.setObjectName("wifiRule")
+            line.setFixedHeight(1)
+            line.setAttribute(Qt.WA_StyledBackground)
+            return line
+
+        self.hidden_network = QPushButton("Entrar em rede oculta…")
+        self.hidden_network.setProperty("wifiAction", "menu")
+        self.hidden_network.clicked.connect(self.open_hidden_network)
+        self.known_networks = QPushButton("Redes conhecidas…")
+        self.known_networks.setProperty("wifiAction", "menu")
+        self.known_networks.clicked.connect(self.open_profiles)
+        self.network_actions = QWidget()
+        actions = QVBoxLayout(self.network_actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(0)
+        actions.addWidget(rule())
+        actions.addSpacing(4)
+        actions.addWidget(self.hidden_network)
+        actions.addWidget(self.known_networks)
+        self.back = QPushButton("‹  Voltar às redes")
+        self.back.setProperty("wifiAction", "menu")
+        self.back.clicked.connect(self.back_from_page)
+        self.back.hide()
+        self.disconnect = QPushButton("Desconectar")
+        self.disconnect.setProperty("wifiAction", "link")
+        self.disconnect.setCursor(Qt.PointingHandCursor)
+        self.disconnect.clicked.connect(self.disconnect_wifi)
+        self.disconnect.hide()
+        manage = QPushButton("Configurações de Wi-Fi…")
+        manage.setProperty("wifiAction", "menu")
+        manage.clicked.connect(self.open_system_connections)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 8)
+        layout.setSpacing(6)
+        header.setContentsMargins(4, 0, 0, 0)
+        layout.addLayout(header)
+        self.current_connection = QWidget()
+        current = QVBoxLayout(self.current_connection)
+        current.setContentsMargins(0, 0, 0, 0)
+        current.setSpacing(2)
+        caption = QHBoxLayout()
+        caption.setContentsMargins(0, 0, 0, 0)
+        caption.addWidget(self.connection, 1)
+        caption.addWidget(self.disconnect)
+        current.addWidget(rule())
+        current.addLayout(caption)
+        current.addWidget(self.connected_row)
+        layout.addWidget(self.current_connection)
+        layout.addWidget(self.status)
+        layout.addWidget(self.networks, 1)
+        layout.addWidget(self.join_form, 1)
+        layout.addWidget(self.security_options, 1)
+        layout.addWidget(self.profile_page, 1)
+        layout.addWidget(self.network_actions)
+        footer = QVBoxLayout()
+        footer.setSpacing(0)
+        footer.addWidget(rule())
+        footer.addSpacing(4)
+        footer.addWidget(self.back)
+        footer.addWidget(manage)
+        layout.addLayout(footer)
+        self.scan = QProcess(self)
+        self.scan.finished.connect(self.show_networks)
+        self.scan.errorOccurred.connect(self.scan_failed)
+        self.scan_wait = QTimer(self, singleShot=True, interval=4000, timeout=self.read_wifi_scan)
+        self.connection_timer = QTimer(self, interval=1000, timeout=self.check_connection)
+        self.command = QProcess(self)
+        self.command.finished.connect(self.disconnect_finished)
+        self.command.errorOccurred.connect(self.disconnect_failed)
+        QApplication.instance().aboutToQuit.connect(self.release_wifi_scan)
+        QApplication.instance().aboutToQuit.connect(self.close_connection_attempt)
+        self.set_connected_networks(set())
+
+    def apply_surface(self, surface):
+        super().apply_surface(surface)
+        _, _, border, foreground, rail, _ = POPUP_COLORS[surface]
+        light = surface == "white"
+        button_fill, button_hover, button_pressed = panel_control_colors(light)
+        danger = "#a52532" if light else "#ff9aa2"
+        disabled_ink = "#676b73" if light else "#b1b4bd"
+        caption_ink = QColor(foreground)
+        caption_ink.setAlpha(140)
+        caption = f"rgba({caption_ink.red()}, {caption_ink.green()}, {caption_ink.blue()}, 140)"
+        rule_ink = f"rgba({caption_ink.red()}, {caption_ink.green()}, {caption_ink.blue()}, 45)"
+        for widget in (self.radio, self.refresh):
+            palette = widget.palette()
+            palette.setColor(QPalette.ButtonText, QColor(foreground))
+            widget.setPalette(palette)
+        self.connected_row.ink = QColor(foreground)
+        self.connected_row.update()
+        self.setStyleSheet(f"""
+            QLabel, QTreeWidget, QPushButton, QCheckBox, QLineEdit {{ color: {foreground}; font-size: 10pt; }}
+            QLabel#wifiTitle {{ font-size: 11pt; font-weight: 600; }}
+            QLabel#wifiPageTitle {{ font-size: 10.5pt; font-weight: 600; padding: 4px 4px; }}
+            QLabel#wifiSection {{ font-size: 8.5pt; font-weight: 600; color: {caption}; padding: 6px 4px 2px 4px; }}
+            QWidget#wifiRule {{ background: {rule_ink}; margin: 0 4px; }}
+            QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
+            QTreeWidget::item {{ padding: 7px 6px; border-radius: 6px; }}
+            QTreeWidget::item:hover, QTreeWidget::item:selected {{
+                background: {button_hover}; color: {foreground};
+            }}
+            {panel_scrollbar_style(light)}
+            QLineEdit {{
+                background: {button_fill}; border: 1px solid {border}; border-radius: 7px; padding: 6px 9px;
+                selection-color: white; selection-background-color: {MAC_BLUE};
+            }}
+            QLineEdit:focus {{ border-color: {MAC_BLUE}; }}
+            QPushButton {{ background: {button_fill}; border: 1px solid transparent;
+                           border-radius: 7px; padding: 5px 11px; min-height: 17px; }}
+            QPushButton[wifiAction="quiet"] {{ background: transparent; }}
+            QPushButton[wifiAction="menu"] {{
+                background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px;
+            }}
+            QPushButton[wifiAction="link"] {{
+                background: transparent; color: {caption}; font-size: 8.5pt; padding: 2px 4px;
+            }}
+            QPushButton[wifiAction="link"]:hover {{ color: {danger}; background: transparent; }}
+            QPushButton[wifiAction="destructive"] {{ color: {danger}; }}
+            QPushButton:hover, QPushButton[wifiAction="quiet"]:hover,
+            QPushButton[wifiAction="menu"]:hover {{ background: {button_hover}; }}
+            QPushButton:pressed, QPushButton[wifiAction="quiet"]:pressed,
+            QPushButton[wifiAction="menu"]:pressed {{ background: {button_pressed}; }}
+            QPushButton[wifiAction="primary"] {{
+                color: white; background: {MAC_BLUE}; font-weight: 600;
+            }}
+            QPushButton[wifiAction="primary"]:hover {{ background: #3396ff; }}
+            QPushButton[wifiAction="primary"]:pressed {{ background: #0062cc; }}
+            QPushButton:focus {{ border-color: {MAC_BLUE}; }}
+            QPushButton#wifiSecurity, QPushButton#wifiSecurityOption {{ text-align: left; }}
+            QPushButton#wifiSecurity {{ padding-right: 30px; }}
+            QPushButton#wifiSecurityOption:checked {{ color: white; background: {MAC_BLUE}; }}
+            QPushButton:disabled, QPushButton[wifiAction="primary"]:disabled {{
+                color: {disabled_ink}; background: {button_fill};
+            }}
+        """)
+
+    def toggle(self):
+        if self.isVisible():
+            self.close()
+            return
+        anchor = self.button.mapToGlobal(QPoint(0, self.button.height()))
+        area = self.button.screen().geometry()
+        x = max(area.left(), min(anchor.x(), area.right() - self.width() + 1))
+        self.move(x, anchor.y() + 7)
+        if not self.connection_attempt:
+            self.show_network_list()
+        self.show()
+        self.button.window().refresh_status()
+        self.update_radio()
+        if self.radio_state is not False:
+            self.refresh_networks()
+
+    def update_radio(self):
+        self.radio_state, _ = wifi_radio_state()
+        self.radio.setEnabled(self.radio_state is not None)
+        self.radio.active = bool(self.radio_state)
+        self.radio.update()
+        action = "Desligar Wi-Fi" if self.radio_state else "Ligar Wi-Fi"
+        self.radio.setAccessibleName(action)
+        self.radio.setToolTip(action)
+        if self.radio_state is False:
+            self.available_networks.clear()
+            self.networks.clear()
+            self.set_connected_networks(set())
+            self.status.setText("Wi-Fi desligado")
+        self.refresh.setEnabled(self.radio_state is not False)
+        self.hidden_network.setEnabled(self.radio_state is not False)
+
+    def toggle_radio(self):
+        if self.radio_state is None:
+            return
+        enable = not self.radio_state
+        _, changed = wifi_radio_state(enable)
+        self.update_radio()
+        self.button.window().refresh_status()
+        if not changed or self.radio_state != enable:
+            self.status.setText("O Windows não alterou o estado do Wi-Fi.")
+        elif enable:
+            self.refresh_networks()
+        else:
+            self.release_wifi_scan()
+
+    def refresh_networks(self):
+        if self.scan_handle or self.scan.state() != QProcess.NotRunning:
+            return
+        self.refresh.setEnabled(False)
+        self.status.setText("Buscando redes próximas…")
+        self.scan_handle = request_wifi_scan()
+        if self.scan_handle:
+            self.scan_wait.start()
+        else:
+            self.read_wifi_scan()
+
+    def read_wifi_scan(self):
+        self.release_wifi_scan()
+        self.scan.start("netsh.exe", ["wlan", "show", "networks", "mode=bssid"])
+
+    def release_wifi_scan(self):
+        self.scan_wait.stop()
+        if self.scan_handle:
+            wlanapi.WlanCloseHandle(self.scan_handle, None)
+            self.scan_handle = None
+
+    def hideEvent(self, event):
+        self.release_wifi_scan()
+        self.refresh.setEnabled(True)
+        self.password.clear()
+        self.reveal_password.setChecked(False)
+        super().hideEvent(event)
+
+    def show_networks(self, exit_code, exit_status):
+        if self.radio_state is False:
+            self.scan.readAllStandardOutput()
+            return
+        self.refresh.setEnabled(True)
+        output = bytes(self.scan.readAllStandardOutput())
+        if exit_code or exit_status != QProcess.NormalExit:
+            self.scan_failed()
+            return
+        try:
+            decoded = output.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = output.decode("oem", errors="replace")
+        rows = re.split(r"(?m)^[ \t]*SSID[ \t]+\d+[ \t]*:[ \t]*", decoded)[1:]
+        networks = {}
+        for row in rows:
+            name, _, details = row.partition("\n")
+            name = name.strip()
+            signals = re.findall(r"(?m):[ \t]*(\d{1,3})%[ \t]*\r?$", details)
+            level = max(map(int, signals), default=-1)
+            networks[name] = max(level, networks.get(name, -1))
+        self.available_networks = networks
+        self.network_details = available_wifi_details()
+        for name, details in self.network_details.items():
+            self.available_networks.setdefault(name, details[5])
+        self.render_networks()
+        if self.selected_network() is not None and not self.connection_attempt and not self.password.text():
+            self.update_join_form()
+
+    def set_connected_networks(self, names):
+        changed = names != self.connected_ssids
+        self.connected_ssids = names
+        current = ", ".join(sorted(names))
+        self.connection.setText("Rede conectada" if current else "Wi-Fi desconectado")
+        self.connected_row.name = current
+        self.connected_row.setVisible(bool(current))
+        self.connected_row.update()
+        self.disconnect.setVisible(len(names) == 1)
+        if self.connection_attempt and self.connection_attempt[2] in names:
+            self.finish_connection(True)
+        if changed and not self.scan_handle and self.scan.state() == QProcess.NotRunning:
+            self.render_networks()
+
+    def render_networks(self):
+        current = self.selected_network()
+        with QSignalBlocker(self.networks):
+            self.networks.clear()
+            for name, level in sorted(self.available_networks.items(), key=lambda item: -item[1]):
+                if name in self.connected_ssids:
+                    continue
+                item = QTreeWidgetItem(self.networks, [name or "Rede oculta"])
+                item.setData(0, Qt.UserRole, name)
+                details = self.network_details.get(name)
+                item.setData(0, Qt.UserRole + 1, bool(details and details[6]))
+                item.setData(0, Qt.UserRole + 2, level)
+                if level >= 0:
+                    item.setToolTip(0, f"Sinal: {level}%")
+                if name == current:
+                    self.networks.setCurrentItem(item)
+        if self.selected_network() != current:
+            self.update_join_form()
+        self.status.setText("Outras redes" if self.networks.topLevelItemCount()
+                            else "Nenhuma outra rede detectada")
+
+    def selected_network(self):
+        item = self.networks.currentItem()
+        return item.data(0, Qt.UserRole) if item is not None else None
+
+    def join_options(self):
+        if self.hidden_join:
+            return (None, *self.security_choice)
+        details = self.network_details.get(self.selected_network())
+        if details is None:
+            return None
+        _, _, profile, auth, cipher, _, secured = details
+        if profile:
+            return profile, None, None
+        if not secured and auth == 1:
+            return None, "open", "none"
+        authentication = {4: "WPAPSK", 7: "WPA2PSK", 9: "WPA3SAE"}.get(auth)
+        encryption = {2: "TKIP", 4: "AES"}.get(cipher)
+        if authentication and encryption:
+            return None, authentication, encryption
+        return None
+
+    def update_join_form(self, *_args):
+        if self.connection_attempt:
+            return
+        name = self.selected_network()
+        if not self.hidden_join and name is None:
+            self.show_network_list()
+            return
+        if not self.hidden_join and name == "":
+            self.open_hidden_network()
+            return
+        self.show_page(self.join_form)
+        self.ssid_input.setVisible(self.hidden_join)
+        self.security.setVisible(self.hidden_join)
+        self.password.clear()
+        self.reveal_password.setChecked(False)
+        options = self.join_options()
+        needs_password = bool(options and options[1] not in (None, "open"))
+        self.password.setVisible(needs_password)
+        self.reveal_password.setVisible(needs_password)
+        self.auto_connect.setVisible(bool(options and not options[0]))
+        self.join_button.setText("Conectar" if options else "Abrir no Windows")
+        self.join_status.setText(("Conectar a uma rede oculta" if self.hidden_join else name) if options
+                                 else "Esta rede precisa dos controles de Wi-Fi do Windows.")
+
+    def show_page(self, page):
+        listing = page is None
+        for widget in (self.networks, self.status, self.current_connection,
+                       self.network_actions, self.refresh, self.radio):
+            widget.setVisible(listing)
+        self.join_form.setVisible(page is self.join_form)
+        self.security_options.setVisible(page is self.security_options)
+        self.profile_page.setVisible(page is self.profile_page)
+        self.back.setVisible(not listing)
+        self.back.setText("‹  Voltar" if page is self.security_options else "‹  Voltar às redes")
+
+    def back_from_page(self):
+        if self.security_options.isVisible():
+            self.show_page(self.join_form)
+            self.security.setFocus()
+        else:
+            self.show_network_list()
+
+    def open_security_options(self):
+        self.show_page(self.security_options)
+        for choice in self.security_options.findChildren(QPushButton):
+            if choice.isChecked():
+                choice.setFocus()
+                break
+
+    def select_security(self, label, value):
+        self.security_choice = value
+        self.security.setText(label)
+        self.update_join_form()
+        self.security.setFocus()
+
+    def show_network_list(self):
+        self.hidden_join = False
+        self.password.clear()
+        self.ssid_input.clear()
+        self.forget_pending = None
+        with QSignalBlocker(self.networks):
+            self.networks.setCurrentItem(None)
+        self.show_page(None)
+
+    def open_hidden_network(self):
+        self.hidden_join = True
+        self.ssid_input.clear()
+        self.auto_connect.setChecked(False)
+        self.update_join_form()
+        self.ssid_input.setFocus()
+
+    def open_profiles(self):
+        self.saved_profiles = saved_wifi_profiles()
+        self.profile_list.clear()
+        for name in sorted(self.saved_profiles, key=str.casefold):
+            QTreeWidgetItem(self.profile_list, [name])
+        self.select_profile()
+        self.show_page(self.profile_page)
+        self.profile_list.setFocus()
+
+    def select_profile(self, *_args):
+        item = self.profile_list.currentItem()
+        self.forget_pending = None
+        self.forget.setText("Esquecer rede")
+        managed = item is not None and all(self.saved_profiles.get(item.text(0), {}).values())
+        self.forget.setEnabled(item is not None and not managed)
+        self.profile_status.setText("Perfil gerenciado pela organização." if managed else
+                                    "Redes conhecidas" if self.saved_profiles else "Nenhuma rede salva.")
+
+    def forget_profile(self):
+        item = self.profile_list.currentItem()
+        if item is None:
+            return
+        name = item.text(0)
+        if self.forget_pending != name:
+            self.forget_pending = name
+            self.forget.setText("Confirmar remoção")
+            self.profile_status.setText(f"Esquecer “{name}”? O Windows pode pedir a senha novamente.")
+            return
+        handle = open_wlan()
+        if not handle:
+            self.profile_status.setText("O serviço de Wi-Fi está indisponível.")
+            return
+        errors = []
+        try:
+            for guid, managed in self.saved_profiles.get(name, {}).items():
+                if not managed:
+                    errors.append(wlanapi.WlanDeleteProfile(handle, guid, name, None))
+        finally:
+            wlanapi.WlanCloseHandle(handle, None)
+        self.open_profiles()
+        self.network_details = available_wifi_details()
+        self.profile_status.setText("O Windows não removeu todos os perfis." if any(errors)
+                                    else f"Rede esquecida: {name}")
+
+    def activate_network(self, *_args):
+        if self.password.isVisible():
+            self.password.setFocus()
+        else:
+            self.join_network()
+
+    def join_network(self):
+        name = self.ssid_input.text() if self.hidden_join else self.selected_network()
+        if self.connection_attempt or name is None:
+            return
+        options = self.join_options()
+        if options is None:
+            self.open_system_connections()
+            return
+        saved_profile, auth, cipher = options
+        if self.hidden_join and not 1 <= len(name.encode("utf-8")) <= 32:
+            self.join_status.setText("Digite o nome exato da rede, com até 32 bytes.")
+            self.ssid_input.setFocus()
+            return
+        password = self.password.text()
+        if auth not in (None, "open") and not (
+            8 <= len(password.encode("utf-8")) <= 63
+            or (auth != "WPA3SAE" and re.fullmatch(r"[0-9a-fA-F]{64}", password))
+        ):
+            self.join_status.setText("Digite uma senha válida de 8 a 63 bytes.")
+            self.password.setFocus()
+            return
+        handle = open_wlan()
+        if not handle:
+            self.join_status.setText("O serviço de Wi-Fi do Windows está indisponível.")
+            return
+        if self.hidden_join:
+            interfaces = wlan_interfaces(handle)
+            if not interfaces:
+                wlanapi.WlanCloseHandle(handle, None)
+                self.join_status.setText("Nenhum adaptador Wi-Fi encontrado.")
+                return
+            guid, ssid = interfaces[0], name.encode("utf-8")
+        else:
+            guid, ssid, *_ = self.network_details[name]
+        save_profile = not saved_profile and self.auto_connect.isChecked()
+        profile = saved_profile or temporary_wifi_profile(
+            name, ssid, auth, cipher, password, save_profile, hidden=self.hidden_join
+        )
+        params = WlanConnectionParameters(0 if saved_profile else 1, profile, None, None, 1, 0)
+        result = wlanapi.WlanConnect(handle, guid, ctypes.byref(params), None)
+        self.password.clear()
+        if result:
+            wlanapi.WlanCloseHandle(handle, None)
+            self.join_status.setText(f"O Windows rejeitou a solicitação de conexão ({result}).")
+            return
+        self.connection_attempt = (handle, guid, name, save_profile, time.monotonic() + 22)
+        self.join_status.setText(f"Conectando a {name}…")
+        self.join_button.setEnabled(False)
+        self.disconnect.setEnabled(False)
+        self.networks.setEnabled(False)
+        self.back.setEnabled(False)
+        self.ssid_input.setEnabled(False)
+        self.security.setEnabled(False)
+        self.password.setEnabled(False)
+        self.auto_connect.setEnabled(False)
+        self.connection_timer.start()
+
+    def check_connection(self):
+        if time.monotonic() >= self.connection_attempt[4]:
+            self.finish_connection(False)
+        else:
+            self.button.window().refresh_status()
+
+    def finish_connection(self, connected):
+        handle, guid, name, save_profile, _ = self.connection_attempt
+        save_error = 0
+        if connected and save_profile:
+            save_error = wlanapi.WlanSaveTemporaryProfile(handle, guid, name, None, 2 | 0x20000, False, None)
+        self.close_connection_attempt()
+        self.join_button.setEnabled(True)
+        self.disconnect.setEnabled(True)
+        self.networks.setEnabled(True)
+        self.back.setEnabled(True)
+        self.ssid_input.setEnabled(True)
+        self.security.setEnabled(True)
+        self.password.setEnabled(True)
+        self.auto_connect.setEnabled(True)
+        if connected:
+            self.show_network_list()
+            if save_error:
+                self.connection.setText("Rede conectada · conexão automática não salva")
+            return
+        self.join_status.setText("Não foi possível conectar. Confira a senha ou tente novamente.")
+
+    def close_connection_attempt(self):
+        if self.connection_attempt:
+            self.connection_timer.stop()
+            wlanapi.WlanCloseHandle(self.connection_attempt[0], None)
+            self.connection_attempt = None
+
+    def disconnect_wifi(self):
+        if self.command.state() != QProcess.NotRunning:
+            return
+        self.disconnect.setEnabled(False)
+        self.command.start("netsh.exe", ["wlan", "disconnect"])
+
+    def disconnect_finished(self, exit_code, exit_status):
+        self.disconnect.setEnabled(True)
+        if exit_code or exit_status != QProcess.NormalExit:
+            self.disconnect_failed()
+            return
+        self.button.window().refresh_status()
+
+    def disconnect_failed(self, *_args):
+        self.disconnect.setEnabled(True)
+        self.status.setText("Não foi possível desconectar o Wi-Fi")
+
+    def scan_failed(self, *_args):
+        if self.radio_state is False:
+            return
+        self.refresh.setEnabled(True)
+        self.status.setText("Não foi possível listar as redes Wi-Fi")
+
+    def open_system_connections(self):
+        self.close()
+        try:
+            os.startfile("ms-availablenetworks:")
+        except OSError as error:
+            log(f"não foi possível abrir as conexões disponíveis: {error}")
 
 
 class ProcessEntry(ctypes.Structure):
@@ -4493,9 +6296,19 @@ class BackgroundTray(BarPopup):
         super().__init__(bar, Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setWindowTitle("Aplicativos em segundo plano — Pingo Dock")
-        self.grid = QGridLayout(self)
+        self.content = QWidget()
+        self.grid = QGridLayout(self.content)
         self.grid.setContentsMargins(7, 7, 7, 7)
         self.grid.setSpacing(2)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QScrollArea.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.content)
+        self.scroll.verticalScrollBar().valueChanged.connect(self.sync_icon_locations)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.addWidget(self.scroll)
         self.provider = QFileIconProvider()
         self.action_menu = None
         self.host = None
@@ -4509,13 +6322,21 @@ class BackgroundTray(BarPopup):
     def apply_surface(self, surface):
         super().apply_surface(surface)
         foreground = POPUP_COLORS[surface][3]
-        self.setStyleSheet(f"QLabel {{ color: {foreground}; font-size: 11px; }}")
+        thumb = "rgba(28, 34, 45, 135)" if surface == "white" else "rgba(255, 255, 255, 135)"
+        self.setStyleSheet(f"""
+            QLabel {{ color: {foreground}; font-size: 11px; }}
+            QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; }}
+            QScrollBar::handle:vertical {{ background: {thumb}; border-radius: 3px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+        """)
 
     def open(self, anchor):
         self.render_icons(anchor)
         self.show()
         self.raise_()
-        self.sync_icon_locations()
+        self.place_at(anchor)
         self.mouse_was_down = self.mouse_is_down()
         self.dismiss_timer.start()
         if self.host and self.host.hwnd:
@@ -4525,8 +6346,6 @@ class BackgroundTray(BarPopup):
         if (self.host.revision != self.drawn_revision and not self.mouse_is_down()
                 and self.action_menu is None):
             self.render_icons(self.parentWidget().tray)
-            self.sync_icon_locations()
-            self.sync_frost()
 
     def render_icons(self, anchor):
         self.clear_icons()
@@ -4565,7 +6384,9 @@ class BackgroundTray(BarPopup):
         if not apps and not icons:
             message = ("Aguardando o registro de ícones dos aplicativos." if has_receiver
                        else "Nenhum aplicativo compatível em execução.")
-            self.grid.addWidget(QLabel(message), 0, 0, 1, 5)
+            placeholder = QLabel(message)
+            placeholder.setWordWrap(True)
+            self.grid.addWidget(placeholder, 0, 0, 1, 5)
         for label, pids, path in apps:
             button = QToolButton()
             button.setFixedSize(30, 30)
@@ -4603,10 +6424,39 @@ class BackgroundTray(BarPopup):
                 self.grid.addWidget(button, row + index // 5, index % 5)
             row += math.ceil(len(buttons) / 5)
 
-        self.adjustSize()
-        area = anchor.screen().availableGeometry()
-        top = anchor.mapToGlobal(QPoint(anchor.width() - self.width(), anchor.height() + 4))
-        self.move(min(max(area.left(), top.x()), area.right() - self.width() + 1), top.y())
+        for index in range(self.grid.count()):
+            self.grid.itemAt(index).widget().show()
+        self.place_at(anchor)
+
+    def place_at(self, anchor):
+        screen = self.parentWidget().screen or anchor.screen()
+        area = screen.availableGeometry().intersected(screen.geometry())
+        if area.isEmpty():
+            area = screen.geometry()
+        anchor_rect = QRect(anchor.mapToGlobal(QPoint()), anchor.size())
+        below_y = max(area.top(), anchor_rect.bottom() + 5)
+        above_bottom = min(area.bottom() + 1, anchor_rect.top() - 4)
+        below = max(0, area.bottom() + 1 - below_y)
+        above = max(0, above_bottom - area.top())
+        self.grid.activate()
+        margins = self.layout().contentsMargins()
+        width = min(area.width(), max(176, self.grid.sizeHint().width() + margins.left() + margins.right()))
+        content_height = self.grid.totalHeightForWidth(width - margins.left() - margins.right())
+        height = max(self.grid.sizeHint().height(), content_height) + margins.top() + margins.bottom()
+        place_below = height <= below or below >= above
+        visible_height = below if place_below else above
+        height = min(height, visible_height or area.height())
+        if self.grid.minimumSize().height() + margins.top() + margins.bottom() > height:
+            width = min(area.width(), width + self.scroll.verticalScrollBar().sizeHint().width())
+        self.resize(width, height)
+        x = min(max(area.left(), anchor_rect.right() + 1 - width), area.right() + 1 - width)
+        y = below_y if place_below else above_bottom - height
+        y = min(max(area.top(), y), area.bottom() + 1 - height)
+        self.move(x, y)
+        if self.isVisible():
+            self.sync_icon_locations()
+            self.sync_frost()
+
     @staticmethod
     def icon_section(path, owned_by_shell=False):
         windows = Path(os.environ.get("WINDIR", r"C:\Windows"))
@@ -4639,12 +6489,19 @@ class BackgroundTray(BarPopup):
         return QIcon(canvas)
 
     def sync_icon_locations(self):
+        if not self.isVisible():
+            return
         frame = wintypes.RECT()
         if not user32.GetWindowRect(int(self.winId()), ctypes.byref(frame)):
             return
         scale = self.devicePixelRatioF()
+        viewport = self.scroll.viewport()
         for icon, button in self.icon_buttons:
-            bounds = button.geometry()
+            visible = QRect(button.mapTo(viewport, QPoint()), button.size()).intersected(viewport.rect())
+            if visible.isEmpty():
+                icon.bounds = None
+                continue
+            bounds = QRect(viewport.mapTo(self, visible.topLeft()), visible.size())
             icon.bounds = (frame.left + round(bounds.left() * scale), frame.top + round(bounds.top() * scale),
                            frame.left + round((bounds.right() + 1) * scale),
                            frame.top + round((bounds.bottom() + 1) * scale))
@@ -4776,6 +6633,230 @@ class VolumePopup(BarPopup):
                 self.slider.setValue(level)
         self.label.setText(f"{level}%")
         self.label.setToolTip("Mudo" if muted else "")
+
+class CalendarPopup(BarPopup):
+    """Calendário no estilo do macOS: mês em destaque, hoje em círculo vermelho."""
+    corner_radius = 14
+    ACCENT = QColor("#ff453a")
+    PAD, CELL, HEADER, WEEK_ROW = 16, 34, 46, 24
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Popup)
+        self.setWindowTitle("Calendário — Pingo Dock")
+        self.locale = QLocale(QLocale.Portuguese, QLocale.Brazil)
+        self.setFixedSize(self.PAD * 2 + self.CELL * 7,
+                          self.HEADER + self.WEEK_ROW + self.CELL * 6 + 58)
+        self.setMouseTracking(True)
+        self.hover = None
+        self.reset()
+
+    def reset(self):
+        from PySide6.QtCore import QDate
+        self.today = QDate.currentDate()
+        self.selected = self.today
+        self.month = QDate(self.today.year(), self.today.month(), 1)
+        self.update()
+
+    def colors(self):
+        _, _, border, foreground, rail, _ = POPUP_COLORS[self.surface]
+        ink = QColor(foreground)
+        dim = QColor(foreground)
+        dim.setAlpha(95)
+        soft = QColor(foreground)
+        soft.setAlpha(150)
+        hover = QColor(foreground)
+        hover.setAlpha(28)
+        return ink, dim, soft, hover
+
+    def first_cell(self):
+        # Semana começa no domingo, como no calendário do macOS em português.
+        return self.month.addDays(-(self.month.dayOfWeek() % 7))
+
+    def cell_rect(self, index):
+        row, col = divmod(index, 7)
+        return QRectF(self.PAD + col * self.CELL, self.HEADER + self.WEEK_ROW + row * self.CELL,
+                      self.CELL, self.CELL)
+
+    def nav_rects(self):
+        right = self.width() - self.PAD
+        y = 14
+        return (QRectF(right - 72, y, 22, 22), QRectF(right - 47, y, 22, 22),
+                QRectF(right - 22, y, 22, 22))
+
+    def hit(self, pos):
+        for name, rect in zip(("prev", "today", "next"), self.nav_rects()):
+            if rect.contains(pos):
+                return name
+        for index in range(42):
+            if self.cell_rect(index).contains(pos):
+                return index
+        return None
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        ink, dim, soft, hover_fill = self.colors()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        base = QFont(self.font())
+
+        # Cabeçalho: mês em negrito e ano mais leve.
+        title = QFont(base)
+        title.setPointSizeF(13)
+        title.setBold(True)
+        painter.setFont(title)
+        painter.setPen(ink)
+        month_name = self.locale.standaloneMonthName(self.month.month()).capitalize()
+        header = QRectF(self.PAD, 12, self.width(), 26)
+        painter.drawText(header, Qt.AlignLeft | Qt.AlignVCenter, month_name)
+        offset = painter.fontMetrics().horizontalAdvance(month_name) + 6
+        year_font = QFont(base)
+        year_font.setPointSizeF(13)
+        painter.setFont(year_font)
+        painter.setPen(soft)
+        painter.drawText(header.adjusted(offset, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                         str(self.month.year()))
+
+        # Navegação: ‹  •  ›
+        for name, rect in zip(("prev", "today", "next"), self.nav_rects()):
+            if self.hover == name:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(hover_fill)
+                painter.drawRoundedRect(rect, 6, 6)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(ink, 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            c = rect.center()
+            if name == "today":
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(ink)
+                painter.drawEllipse(c, 2.6, 2.6)
+            else:
+                d = -1 if name == "prev" else 1
+                path = QPainterPath(QPointF(c.x() - 2 * d, c.y() - 5))
+                path.lineTo(c.x() + 2.5 * d, c.y())
+                path.lineTo(c.x() - 2 * d, c.y() + 5)
+                painter.drawPath(path)
+
+        # Dias da semana.
+        small = QFont(base)
+        small.setPointSizeF(8.5)
+        small.setBold(True)
+        painter.setFont(small)
+        painter.setPen(dim)
+        for col, letter in enumerate("DSTQQSS"):
+            painter.drawText(QRectF(self.PAD + col * self.CELL, self.HEADER, self.CELL, self.WEEK_ROW),
+                             Qt.AlignCenter, letter)
+
+        # Grade de dias.
+        day_font = QFont(base)
+        day_font.setPointSizeF(10.5)
+        start = self.first_cell()
+        for index in range(42):
+            date = start.addDays(index)
+            rect = self.cell_rect(index)
+            circle = rect.adjusted(3, 3, -3, -3)
+            in_month = date.month() == self.month.month()
+            is_today = date == self.today
+            day_font.setBold(is_today)
+            painter.setFont(day_font)
+            painter.setPen(Qt.NoPen)
+            if is_today:
+                painter.setBrush(self.ACCENT)
+                painter.drawEllipse(circle)
+            elif date == self.selected:
+                fill = QColor(self.ACCENT)
+                fill.setAlpha(60)
+                painter.setBrush(fill)
+                painter.drawEllipse(circle)
+            elif self.hover == index:
+                painter.setBrush(hover_fill)
+                painter.drawEllipse(circle)
+            if is_today:
+                painter.setPen(QColor("#ffffff"))
+            elif not in_month:
+                painter.setPen(dim)
+            elif date.dayOfWeek() in (6, 7):
+                painter.setPen(soft)
+            else:
+                painter.setPen(ink)
+            painter.drawText(rect, Qt.AlignCenter, str(date.day()))
+
+        # Rodapé: data selecionada por extenso.
+        top = self.HEADER + self.WEEK_ROW + self.CELL * 6 + 8
+        painter.setPen(QPen(dim, 1))
+        painter.drawLine(QPointF(self.PAD, top), QPointF(self.width() - self.PAD, top))
+        label = QFont(base)
+        label.setPointSizeF(8.5)
+        label.setBold(True)
+        painter.setFont(label)
+        painter.setPen(self.ACCENT)
+        caption = "HOJE" if self.selected == self.today else self.locale.toString(
+            self.selected, "dddd").upper()
+        painter.drawText(QRectF(self.PAD, top + 8, self.width(), 16), Qt.AlignLeft | Qt.AlignVCenter, caption)
+        text = QFont(base)
+        text.setPointSizeF(10)
+        painter.setFont(text)
+        painter.setPen(ink)
+        painter.drawText(QRectF(self.PAD, top + 25, self.width() - 2 * self.PAD, 20),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         self.locale.toString(self.selected, "dddd, d 'de' MMMM 'de' yyyy").capitalize())
+
+    def mouseMoveEvent(self, event):
+        hover = self.hit(event.position())
+        if hover != self.hover:
+            self.hover = hover
+            self.setCursor(Qt.PointingHandCursor if hover is not None else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        self.hover = None
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if not self.rect().contains(event.position().toPoint()):
+            return super().mousePressEvent(event)  # fora: Qt.Popup fecha
+        target = self.hit(event.position())
+        if target == "prev":
+            self.month = self.month.addMonths(-1)
+        elif target == "next":
+            self.month = self.month.addMonths(1)
+        elif target == "today":
+            self.reset()
+        elif isinstance(target, int):
+            self.selected = self.first_cell().addDays(target)
+            if self.selected.month() != self.month.month():
+                self.month = self.selected.addDays(1 - self.selected.day())
+        self.update()
+
+    def wheelEvent(self, event):
+        self.month = self.month.addMonths(-1 if event.angleDelta().y() > 0 else 1)
+        self.update()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key in (Qt.Key_Left, Qt.Key_PageUp):
+            self.month = self.month.addMonths(-1)
+        elif key in (Qt.Key_Right, Qt.Key_PageDown):
+            self.month = self.month.addMonths(1)
+        elif key == Qt.Key_Home:
+            self.reset()
+        else:
+            return super().keyPressEvent(event)
+        self.update()
+
+    def toggle(self, anchor_widget):
+        if self.isVisible():
+            self.close()
+            return
+        self.reset()
+        anchor = anchor_widget.mapToGlobal(QPoint(anchor_widget.width() // 2, anchor_widget.height()))
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        area = screen.geometry()
+        x = min(max(area.left() + 6, anchor.x() - self.width() // 2), area.right() - self.width() - 5)
+        self.move(x, anchor.y() + 7)
+        self.show()
+        self.setFocus()
+
 
 class VolumeButton(QToolButton):
     def __init__(self):
@@ -5002,6 +7083,305 @@ class DesktopButton(QToolButton):
         user32.keybd_event(windows, 0, KEYEVENTF_KEYUP, 0)
 
 
+NOTES_PATH = DATA_DIR / "notas.json"
+
+
+class NotesTaskDelegate(QStyledItemDelegate):
+    """Pendência no estilo do Lembretes do macOS: círculo que vira ✓ azul."""
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+
+    def sizeHint(self, option, index):
+        return QSize(option.rect.width(), 32)
+
+    @staticmethod
+    def circle_rect(rect):
+        return QRectF(rect.left() + 6, rect.center().y() - 8.5, 17, 17)
+
+    @staticmethod
+    def remove_rect(rect):
+        return QRectF(rect.right() - 26, rect.center().y() - 10, 20, 20)
+
+    def paint(self, painter, option, index):
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = QColor(POPUP_COLORS[self.popup.surface][3])
+        rect = QRectF(option.rect)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        if hovered:
+            fill = QColor(ink)
+            fill.setAlpha(22)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 6, 6)
+        done = bool(index.data(Qt.UserRole))
+        circle = self.circle_rect(rect)
+        if done:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(MAC_BLUE))
+            painter.drawEllipse(circle)
+            tick = QPainterPath(QPointF(circle.left() + 4.6, circle.center().y() + 0.3))
+            tick.lineTo(circle.left() + 7.4, circle.center().y() + 3)
+            tick.lineTo(circle.right() - 4.3, circle.center().y() - 3)
+            painter.setPen(QPen(QColor("#ffffff"), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(tick)
+        else:
+            outline = QColor(ink)
+            outline.setAlpha(120)
+            painter.setPen(QPen(outline, 1.3))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawEllipse(circle.adjusted(0.5, 0.5, -0.5, -0.5))
+        font = QFont(option.font)
+        font.setStrikeOut(done)
+        painter.setFont(font)
+        text_ink = QColor(ink)
+        text_ink.setAlpha(110 if done else 255)
+        painter.setPen(text_ink)
+        text_rect = rect.adjusted(32, 0, -32 if hovered else -6, 0)
+        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter,
+                         painter.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight,
+                                                          int(text_rect.width())))
+        if hovered:
+            cross = QColor(ink)
+            cross.setAlpha(140)
+            painter.setPen(QPen(cross, 1.3, Qt.SolidLine, Qt.RoundCap))
+            c = self.remove_rect(rect).center()
+            painter.drawLine(QPointF(c.x() - 3.5, c.y() - 3.5), QPointF(c.x() + 3.5, c.y() + 3.5))
+            painter.drawLine(QPointF(c.x() + 3.5, c.y() - 3.5), QPointF(c.x() - 3.5, c.y() + 3.5))
+        painter.restore()
+
+
+class NotesPopup(BarPopup):
+    """Bloco de notas rápido: pendências do dia e anotações livres, salvos sozinhos."""
+    corner_radius = 14
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.Popup)
+        self.setWindowTitle("Notas — Pingo Dock")
+        self.setFixedSize(330, 470)
+        self.locale = QLocale(QLocale.Portuguese, QLocale.Brazil)
+        title = QLabel("Notas")
+        title.setObjectName("notesTitle")
+        self.date = QLabel()
+        self.date.setObjectName("notesCaption")
+        self.tasks_caption = QLabel()
+        self.tasks_caption.setObjectName("notesSection")
+        self.clear_done = QPushButton("Limpar concluídas")
+        self.clear_done.setObjectName("notesLink")
+        self.clear_done.setCursor(Qt.PointingHandCursor)
+        self.clear_done.clicked.connect(self.remove_done)
+        self.new_task = QLineEdit()
+        self.new_task.setPlaceholderText("Nova pendência")
+        self.new_task.setAccessibleName("Nova pendência")
+        self.new_task.setMaxLength(200)
+        self.new_task.returnPressed.connect(self.add_task)
+        self.tasks = QTreeWidget()
+        self.tasks.setHeaderHidden(True)
+        self.tasks.setRootIsDecorated(False)
+        self.tasks.setIndentation(0)
+        self.tasks.setMouseTracking(True)
+        self.tasks.setSelectionMode(QAbstractItemView.NoSelection)
+        self.tasks.setFocusPolicy(Qt.NoFocus)
+        self.tasks.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tasks.setAccessibleName("Pendências")
+        self.tasks.setItemDelegate(NotesTaskDelegate(self))
+        self.tasks.viewport().installEventFilter(self)
+        self.notes_caption = QLabel("Anotações")
+        self.notes_caption.setObjectName("notesSection")
+        from PySide6.QtWidgets import QPlainTextEdit
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("Escreva algo para lembrar depois…")
+        self.notes.setAccessibleName("Anotações")
+        self.notes.textChanged.connect(self.schedule_save)
+        header = QVBoxLayout()
+        header.setSpacing(0)
+        header.addWidget(title)
+        header.addWidget(self.date)
+        task_header = QHBoxLayout()
+        task_header.addWidget(self.tasks_caption, 1)
+        task_header.addWidget(self.clear_done)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(6)
+        layout.addLayout(header)
+        layout.addLayout(task_header)
+        layout.addWidget(self.new_task)
+        layout.addWidget(self.tasks, 3)
+        layout.addWidget(self.notes_caption)
+        layout.addWidget(self.notes, 2)
+        self.save_timer = QTimer(self, singleShot=True, interval=500, timeout=self.save)
+        self.load()
+        self.apply_surface("transparent")
+
+    # ---- dados ------------------------------------------------------------
+    def load(self):
+        try:
+            data = json.loads(NOTES_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        with QSignalBlocker(self.notes):
+            self.notes.setPlainText(str(data.get("notes", "")))
+        for task in data.get("tasks", []):
+            if isinstance(task, dict) and str(task.get("text", "")).strip():
+                self.append_task(str(task["text"]), bool(task.get("done")))
+        self.refresh_caption()
+
+    def save(self):
+        self.save_timer.stop()
+        data = {
+            "tasks": [{"text": item.text(0), "done": bool(item.data(0, Qt.UserRole))}
+                      for item in map(self.tasks.topLevelItem, range(self.tasks.topLevelItemCount()))],
+            "notes": self.notes.toPlainText(),
+        }
+        try:
+            NOTES_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as error:
+            log(f"não foi possível salvar as notas: {error}")
+
+    def schedule_save(self):
+        self.save_timer.start()
+
+    # ---- pendências -------------------------------------------------------
+    def append_task(self, text, done=False):
+        item = QTreeWidgetItem(self.tasks, [text])
+        item.setData(0, Qt.UserRole, done)
+        item.setToolTip(0, text)
+        return item
+
+    def add_task(self):
+        text = self.new_task.text().strip()
+        if not text:
+            return
+        self.tasks.scrollToItem(self.append_task(text))
+        self.new_task.clear()
+        self.changed()
+
+    def remove_done(self):
+        for index in reversed(range(self.tasks.topLevelItemCount())):
+            if self.tasks.topLevelItem(index).data(0, Qt.UserRole):
+                self.tasks.takeTopLevelItem(index)
+        self.changed()
+
+    def changed(self):
+        self.refresh_caption()
+        self.schedule_save()
+
+    def refresh_caption(self):
+        total = self.tasks.topLevelItemCount()
+        done = sum(bool(self.tasks.topLevelItem(i).data(0, Qt.UserRole)) for i in range(total))
+        pending = total - done
+        self.tasks_caption.setText("Pendências" + (f" · {pending}" if pending else ""))
+        self.clear_done.setVisible(done > 0)
+        parent = self.parent()
+        if hasattr(parent, "notes_button"):
+            parent.notes_button.set_pending(pending)
+
+    def eventFilter(self, watched, event):
+        if watched is self.tasks.viewport() and event.type() == QEvent.MouseButtonRelease:
+            item = self.tasks.itemAt(event.position().toPoint())
+            if item is not None and event.button() == Qt.LeftButton:
+                rect = QRectF(self.tasks.visualItemRect(item))
+                pos = event.position()
+                if NotesTaskDelegate.remove_rect(rect).contains(pos):
+                    self.tasks.takeTopLevelItem(self.tasks.indexOfTopLevelItem(item))
+                else:
+                    item.setData(0, Qt.UserRole, not item.data(0, Qt.UserRole))
+                self.changed()
+                return True
+        return super().eventFilter(watched, event)
+
+    # ---- aparência e abertura ---------------------------------------------
+    def apply_surface(self, surface):
+        super().apply_surface(surface)
+        _, _, border, foreground, _, _ = POPUP_COLORS[surface]
+        light = surface == "white"
+        control, _, _ = panel_control_colors(light)
+        ink = QColor(foreground)
+        caption = f"rgba({ink.red()}, {ink.green()}, {ink.blue()}, 140)"
+        self.setStyleSheet(f"""
+            QLabel, QLineEdit, QPlainTextEdit, QTreeWidget, QPushButton {{ color: {foreground}; font-size: 10pt; }}
+            QLabel#notesTitle {{ font-size: 13pt; font-weight: 600; padding: 0 2px; }}
+            QLabel#notesCaption {{ color: {caption}; font-size: 9pt; padding: 0 2px 4px; }}
+            QLabel#notesSection {{ color: {caption}; font-size: 8.5pt; font-weight: 600; padding: 6px 2px 0; }}
+            QPushButton#notesLink {{ background: transparent; border: 0; color: {MAC_BLUE};
+                                     font-size: 8.5pt; padding: 6px 2px 0; }}
+            QPushButton#notesLink:hover {{ text-decoration: underline; }}
+            QLineEdit, QPlainTextEdit {{
+                background: {control}; border: 1px solid transparent; border-radius: 8px; padding: 6px 8px;
+                selection-color: white; selection-background-color: {MAC_BLUE};
+            }}
+            QLineEdit:focus, QPlainTextEdit:focus {{ border-color: rgba(10, 132, 255, 150); }}
+            QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
+            {panel_scrollbar_style(light)}
+        """)
+        palette = self.palette()
+        placeholder = QColor(foreground)
+        placeholder.setAlpha(120)
+        palette.setColor(QPalette.PlaceholderText, placeholder)
+        for widget in (self.new_task, self.notes):
+            widget.setPalette(palette)
+
+    def toggle(self, anchor_widget):
+        if self.isVisible():
+            self.close()
+            return
+        today = QDateTime.currentDateTime().date()
+        self.date.setText(self.locale.toString(today, "dddd, d 'de' MMMM").capitalize())
+        anchor = anchor_widget.mapToGlobal(QPoint(anchor_widget.width(), anchor_widget.height()))
+        screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
+        area = screen.geometry()
+        x = min(anchor.x() - self.width() + 40, area.right() - self.width() - 5)
+        self.move(max(area.left() + 5, x), anchor.y() + 7)
+        self.show()
+        self.new_task.setFocus()
+
+    def hideEvent(self, event):
+        if self.save_timer.isActive():
+            self.save()
+        super().hideEvent(event)
+
+
+class NotesButton(QToolButton):
+    """Indicador de notas: folha com linhas, com um ponto quando há pendências."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Notas")
+        self.setToolTip("Notas")
+        self.setStyleSheet(STATUS_BUTTON_STYLE)
+        self.setFixedSize(28, 26)
+        self.setIconSize(QSize(20, 20))
+        self.pending = 0
+
+    def set_pending(self, pending):
+        if pending != self.pending:
+            self.pending = pending
+            self.setToolTip(f"Notas · {pending} pendência{'s' if pending != 1 else ''}" if pending else "Notas")
+            self.refresh_icon()
+
+    def refresh_icon(self):
+        pixmap = QPixmap(40, 40)
+        pixmap.setDevicePixelRatio(2)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        ink = status_ink(self)
+        painter.setPen(QPen(ink, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(QRectF(4, 2.6, 12, 14.8), 2.4, 2.4)
+        for y, right in ((7, 13), (10, 13), (13, 10.5)):
+            painter.drawLine(QPointF(7, y), QPointF(right, y))
+        if self.pending:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(ink)
+            painter.drawEllipse(QPointF(16, 3.4), 2.4, 2.4)
+        painter.end()
+        self.setIcon(status_icon_with_shadow(pixmap))
+
+
 TOP_BAR_SURFACES = (
     ("transparent", "Transparente"),
     ("black", "Preto"),
@@ -5087,6 +7467,10 @@ class TopBar(QWidget):
         layout.addLayout(indicators, 0, 0)
         self.clock = QLabel()
         self.add_shadow(self.clock)
+        self.clock.setCursor(Qt.PointingHandCursor)
+        self.clock.setToolTip("Abrir calendário")
+        self.clock.installEventFilter(self)
+        self.calendar = CalendarPopup(self)
         layout.addWidget(self.clock, 0, 1, Qt.AlignCenter)
         self.tray = QToolButton()
         self.tray.setAccessibleName("Ícones em segundo plano")
@@ -5096,16 +7480,20 @@ class TopBar(QWidget):
         self.tray.setIconSize(QSize(18, 18))
         self.tray.clicked.connect(self.open_tray)
         self.desktop = DesktopButton()
+        self.notes_button = NotesButton()
+        self.notes = NotesPopup(self)
+        self.notes_button.clicked.connect(lambda: self.notes.toggle(self.notes_button))
         right = QHBoxLayout()
         right.setSpacing(2)
         right.addStretch()
         right.addWidget(self.tray)
+        right.addWidget(self.notes_button)
         right.addWidget(self.desktop)
         layout.addLayout(right, 0, 2)
         self.status_icons = (self.battery_symbol, self.network_symbol, self.volume, self.bluetooth,
-                             self.tray, self.desktop)
+                             self.tray, self.notes_button, self.desktop)
         for icon in self.status_icons:
-            if icon in (self.volume, self.bluetooth, self.tray, self.desktop):
+            if icon in (self.volume, self.bluetooth, self.tray, self.notes_button, self.desktop):
                 icon.setProperty("statusIconSize", icon.iconSize())
             icon.installEventFilter(self)
         self.background_tray = BackgroundTray(self)
@@ -5144,6 +7532,11 @@ class TopBar(QWidget):
         widget.setGraphicsEffect(shadow)
 
     def eventFilter(self, watched, event):
+        if watched is self.clock:
+            if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                self.calendar.toggle(self.clock)
+                return True
+            return super().eventFilter(watched, event)
         if event.type() in (QEvent.Enter, QEvent.Leave):
             hovered = event.type() == QEvent.Enter
             watched.setProperty("statusHovered", hovered)
@@ -5159,6 +7552,7 @@ class TopBar(QWidget):
         if self.screen is not None:
             try:
                 self.screen.geometryChanged.disconnect(self.on_screen_geometry_changed)
+                self.screen.availableGeometryChanged.disconnect(self.reposition_tray)
             except RuntimeError:
                 pass
         self.screen = screen
@@ -5168,7 +7562,12 @@ class TopBar(QWidget):
                 self.volume.popup.close()
                 self.unregister_appbar()
             screen.geometryChanged.connect(self.on_screen_geometry_changed)
+            screen.availableGeometryChanged.connect(self.reposition_tray)
             self.place(screen.geometry())
+
+    def reposition_tray(self, *_args):
+        if self.background_tray.isVisible():
+            self.background_tray.place_at(self.tray)
 
     def on_screen_geometry_changed(self, geometry):
         self.reset_tray_session()
@@ -5243,6 +7642,7 @@ class TopBar(QWidget):
         user32.SetWindowPos(data.window, None, r.left, visual_top, r.right - r.left, height,
                             SWP_NOACTIVATE | 0x0004)
         self.sync_surface()
+        self.reposition_tray()
         QTimer.singleShot(150, self.fit_overlapping_windows)
 
     def fit_overlapping_windows(self):
@@ -5377,7 +7777,11 @@ class TopBar(QWidget):
         ink = QColor("#252a32" if light else "#ffffff")
         self.setStyleSheet(f"QLabel, QToolButton {{ color: {ink.name()}; font-size: 10pt; }}")
         self.volume.popup.apply_surface(self.surface)
+        if self.network_symbol.popup is not None:
+            self.network_symbol.popup.apply_surface(self.surface)
         self.background_tray.apply_surface(self.surface)
+        self.calendar.apply_surface(self.surface)
+        self.notes.apply_surface(self.surface)
         for widget in self.status_icons:
             widget.setProperty("statusInk", ink)
             widget.update()
@@ -5387,6 +7791,7 @@ class TopBar(QWidget):
         self.bluetooth.refresh_icon()
         self.display_peripheral_batteries()
         self.desktop.refresh_icon()
+        self.notes_button.refresh_icon()
 
         chevron = QPixmap(32, 32)
         chevron.setDevicePixelRatio(2)
@@ -5405,7 +7810,16 @@ class TopBar(QWidget):
         if self.surface == "glass" and self.isVisible():
             if self.surface_blur is None:
                 self.surface_blur = BlurBehind(radius=0)
-            self.surface_blur.place(self.geometry(), int(self.winId()))
+            hwnd = int(self.winId())
+            self.surface_blur.place(self.geometry(), hwnd)
+            # A primeira exibição pode deslocar a janela auxiliar para dentro da
+            # área útil. A barra registrada ocupa justamente a faixa reservada.
+            # Alinhe as duas janelas em pixels físicos depois de mostrar o vidro.
+            bounds = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(bounds)):
+                user32.SetWindowPos(int(self.surface_blur.winId()), hwnd, bounds.left, bounds.top,
+                                    bounds.right - bounds.left, bounds.bottom - bounds.top,
+                                    SWP_NOACTIVATE)
         elif self.surface_blur is not None:
             self.surface_blur.hide()
 
@@ -5449,7 +7863,7 @@ class TopBar(QWidget):
     def contextMenuEvent(self, event):
         event.accept()
         self.context_point = event.globalPos()
-        if sys.getwindowsversion().build >= 22000:
+        if WINDOWS_11_OR_LATER:
             self.show_taskbar_actions()
             return
         taskbar = explorer_taskbar()
@@ -5478,6 +7892,9 @@ class TopBar(QWidget):
         menu.addAction("Gerenciador de Tarefas", lambda: self.open_taskbar_action("taskmgr.exe"))
         menu.addAction("Configurações da barra de tarefas",
                        lambda: self.open_taskbar_action("ms-settings:taskbar"))
+        if self.group is not None:
+            menu.addSeparator()
+            menu.addAction("Configurações do Pingo Dock…", lambda: self.group.show_settings("appearance"))
         try:
             menu.exec(self.context_point)
         finally:
@@ -5556,6 +7973,13 @@ class TopBar(QWidget):
 
     def refresh_network(self):
         output = bytes(self.wifi.readAllStandardOutput())
+        if self.network_symbol.popup is not None and self.wifi.exitCode() == 0:
+            try:
+                decoded = output.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = output.decode("oem", errors="replace")
+            names = re.findall(r"(?m)^[ \t]*SSID[ \t]*:[ \t]*([^\r\n]+)", decoded)
+            self.network_symbol.popup.set_connected_networks({name.strip() for name in names if name.strip()})
         signals = re.findall(rb"(?m)^\s*[^:\r\n]+:\s*(\d{1,3})%\s*$", output)
         levels = [int(signal) for signal in signals if int(signal) <= 100]
         if levels:
@@ -5800,6 +8224,7 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     configure_ui_font(app)
+    app.setWindowIcon(pingo_icon())
     app.setQuitOnLastWindowClosed(False)
     group = DockGroup()
     group.build()          # um dock por tela (ou só na principal)
