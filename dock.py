@@ -105,7 +105,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.8"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.9"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -155,6 +155,7 @@ BOUNCE_TIME = 1.0   # duração do pulo ao abrir um app (s)
 SEP_SLOT = 6        # largura do "espaço" de um separador (além do espaçamento normal)
 LEARN_TIME = 15.0   # por quanto tempo, após abrir um app, tentamos descobrir seu processo real
 NET_RETRY_SECS = 10.0  # intervalo entre tentativas de carregar ícones da rede
+NETWORK_REFRESH_SECS = 30.0  # consulta do sinal de Wi-Fi (a bateria continua a cada 8 s)
 UPDATE_EVERY_SECS = 6 * 3600  # de quanto em quanto tempo procurar versão nova
 HOTKEY_ID = 1
 DOCK_FOCUS_HOTKEY_ID = 2
@@ -1337,13 +1338,13 @@ def _load_icon_full(path: str, target: str, provider: QFileIconProvider,
         missing.append(target)
     if not target_ok and is_folder:
         # Pasta de rede fora do ar: pasta genérica em vez do .lnk com a seta.
-        pm = provider.icon(QFileIconProvider.IconType.Folder).pixmap(QSize(ICON_RES, ICON_RES))
+        pm = provider.icon(QFileIconProvider.IconType.Folder).pixmap(QSize(px, px))
         if not pm.isNull():
             return pm
     info = QFileInfo(target if target_ok else path)
-    pm = provider.icon(info).pixmap(QSize(ICON_RES, ICON_RES))
+    pm = provider.icon(info).pixmap(QSize(px, px))
     if pm.isNull():
-        pm = provider.icon(QFileIconProvider.IconType.File).pixmap(QSize(ICON_RES, ICON_RES))
+        pm = provider.icon(QFileIconProvider.IconType.File).pixmap(QSize(px, px))
     return pm
 
 
@@ -2391,6 +2392,9 @@ class BarPopup(QWidget):
             self.frost.close()
             self.frost.deleteLater()
             self.frost = None
+        # Todo painel da barra some com widgets e ícones que só ele usou:
+        # devolve ao Windows as páginas depois que o Qt apagar os filhos.
+        QTimer.singleShot(250, trim_memory)
         super().hideEvent(event)
 
     def paintEvent(self, _event):
@@ -2534,7 +2538,7 @@ class StartLauncher(BarPopup):
             animation.setDuration(duration)
             animation.setEasingCurve(QEasingCurve.OutCubic)
             self.open_animation.addAnimation(animation)
-        self.search.textChanged.connect(self.filter_apps)
+        self.search.textChanged.connect(self.schedule_filter)
         self.search.returnPressed.connect(self.select_search_result)
         self.apps.itemActivated.connect(self.activate_entry)
         self.apps.itemClicked.connect(self.activate_entry)
@@ -2558,6 +2562,8 @@ class StartLauncher(BarPopup):
         self.icon_refresh = QTimer(self, singleShot=True, interval=30, timeout=self.load_visible_icons)
         self.shortcut_poll = QTimer(self, interval=40, timeout=self.read_shortcuts)
         self.catalog_refresh = QTimer(self, singleShot=True, interval=150, timeout=self.refresh_catalog_view)
+        # Cada tecla reconstruía a árvore inteira do Iniciar: espera o usuário parar de digitar.
+        self.search_timer = QTimer(self, singleShot=True, interval=180, timeout=self.filter_apps)
         self.folder_icon = self.dock.provider.icon(QFileIconProvider.Folder)
         self.generic_icon = self.dock.provider.icon(QFileIconProvider.File)
         self.catalog_state = "loading"
@@ -2775,6 +2781,7 @@ class StartLauncher(BarPopup):
             self.search.clear()
         self.clear_search.setVisible(False)
         self.apps.setAnimated(False)
+        self.search_timer.stop()  # um debounce pendente reconstruiria a lista de novo
         self.filter_apps()
         self.apps.setAnimated(animations)
         start = QPoint(position.x(), min(position.y() + 7, screen.bottom() + 1 - self.height()))
@@ -2865,6 +2872,16 @@ class StartLauncher(BarPopup):
     def refresh_catalog_view(self):
         if self.isVisible():
             self.filter_apps(preserve_scroll=True)
+
+    def schedule_filter(self, *_args):
+        """Espera o usuário parar de digitar antes de reconstruir a lista."""
+        self.search_timer.start()
+
+    def flush_search(self):
+        """Aplica na hora o filtro que ainda estava esperando o debounce."""
+        if self.search_timer.isActive():
+            self.search_timer.stop()
+            self.filter_apps()
 
     def filter_apps(self, _text=None, *, preserve_scroll=False):
         self.catalog_refresh.stop()
@@ -3041,6 +3058,7 @@ class StartLauncher(BarPopup):
         return shell_item_icon_image(target)
 
     def select_search_result(self):
+        self.flush_search()  # Enter não pode usar a lista de antes do debounce
         item = self.apps.currentItem()
         if item is None and self.search.text():
             item = self.apps.topLevelItem(0)
@@ -3146,6 +3164,7 @@ class StartLauncher(BarPopup):
                 self.close()
                 return True
             if watched is self.search and key in (Qt.Key_Down, Qt.Key_Up):
+                self.flush_search()  # a navegação percorre a lista já filtrada
                 item = self.apps.currentItem()
                 step = self.apps.itemBelow if key == Qt.Key_Down else self.apps.itemAbove
                 if item is None:
@@ -7417,6 +7436,7 @@ class TopBar(QWidget):
         self.appbar_position = None
         self.native_taskbar_visible = None
         self.appbar_native_visible = None
+        self.network_last = 0.0
         self.work_area_deadline = 0.0
         self.explorer_restart = user32.RegisterWindowMessageW("TaskbarCreated")
         self.appbar_timer = QTimer(self, singleShot=True, interval=60, timeout=self.reserve_work_area)
@@ -7968,7 +7988,11 @@ class TopBar(QWidget):
             self.battery_symbol.update()
             self.battery_percent.setText(f"{status.percent}%")
             self.battery.setToolTip("Bateria carregando" if charging else "Nível da bateria")
-        if self.wifi.state() == QProcess.NotRunning:
+        # O sinal do Wi-Fi muda devagar: consultar a cada 8 s só criava processos
+        # netsh à toa. A bateria do computador continua sendo lida a cada 8 s.
+        if (self.wifi.state() == QProcess.NotRunning
+                and time.monotonic() - self.network_last >= NETWORK_REFRESH_SECS):
+            self.network_last = time.monotonic()
             self.wifi.start("netsh.exe", ["wlan", "show", "interfaces"])
 
     def refresh_network(self):

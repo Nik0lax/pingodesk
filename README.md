@@ -20,6 +20,13 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.9
+
+- **Menos RAM depois de usar.** Ao fechar o Iniciar, o calendário, as notas, o Wi-Fi, o volume ou a bandeja, o Pingo devolve ao Windows a memória que só aquele painel usou. Antes, abrir o Iniciar uma vez deixava o Dock em ~23 MB até reiniciar; agora ele volta ao repouso em poucos segundos. Veja a [medição](#medição-da-149).
+- **Busca do Iniciar mais leve.** A lista é filtrada 180 ms depois da última tecla, em vez de ser refeita a cada caractere.
+- **Barra superior econômica.** O sinal de Wi-Fi é consultado a cada 30 segundos (a bateria continua a cada 8), e as consultas de rede não se acumulam mais.
+- **Ícones de pastas e documentos no tamanho final**, sem extrair em 256 px para reduzir depois.
+
 ## Novidades da versão 1.4.8
 
 - **Calendário na barra superior.** Clique na data e hora para abrir um calendário no estilo do macOS, com navegação entre meses e o dia de hoje em destaque.
@@ -63,6 +70,18 @@ O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquant
 | Miniaturas abertas | 23,85 MiB | 24,02 MiB | 42,17 MiB | 42,22 MiB |
 
 Medições no Windows 10 Home, build 19045, com Explorer ativo e o mesmo perfil do Dock. Em cada pacote, esperei 15 segundos após iniciar e medi os quatro cenários em sequência. Os valores são medianas de seis amostras por cenário. A memória do Explorer fica fora da tabela, inclusive a usada pela bandeja nativa na 1.4.3.
+
+### Medição da 1.4.9
+
+O pacote 1.4.9 mediu **9,73 MiB de WS privado em repouso** no Dock e **0,42 MiB** no auxiliar da barra. O ganho desta versão aparece na última linha da tabela: sem os cortes, fechar o Iniciar não devolvia a memória que ele tinha alocado.
+
+| Cenário | 1.4.9 | 1.4.9 antes dos cortes |
+|---|---:|---:|
+| Repouso | 9,73 MiB | 8,92 MiB |
+| Iniciar aberto | 24,22 MiB | 24,30 MiB |
+| Depois de fechar o Iniciar | **9,49 MiB** | 23,45 MiB |
+
+A diferença no repouso está dentro da variação entre execuções; o que muda de patamar é o depois de fechar. O desfoque responde por cerca de 1,6 MiB: com ele desligado, o repouso fica em 7,74 MiB. Os números vêm do `docs/medir-ram.ps1` (WS privado do contador de desempenho), no Windows 10 build 19045, com o mesmo perfil de 14 apps e ícone de 44 px. Não são diretamente comparáveis à tabela 1.4.3 × 1.4.5 acima, que usou a RAM física privada residente.
 
 ### Comparação anterior com a 1.4.2
 
@@ -126,7 +145,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.8.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.9.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
@@ -186,6 +205,19 @@ Os prints foram capturados com o aplicativo em execução, usando um perfil temp
 O teste de substituição deve ser feito em uma sessão isolada e numa edição compatível, com o Explorer como shell para o primeiro cenário e o Pingo para os seguintes. A integração de notificações do Windows sem o Explorer e a reserva de espaço para janelas maximizadas ainda precisam de validação nesse modo. [Edições compatíveis com o Shell Launcher](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
 
 Execute `.\docs\medir-shell.ps1 -Cenario Windows`, depois `-Cenario PingoComExplorer` e `-Cenario PingoShell` nos estados correspondentes. Se o Explorador de Arquivos puder ser aberto sem assumir o shell, repita com `-Cenario PingoShellComArquivos`. O medidor valida a sessão e retorna a mediana da RAM disponível, memória comprometida e memória residente privada dos processos. Mantenha os mesmos aplicativos, papel de parede e tempo de espera em cada rodada.
+
+### Medição de RAM por cenário
+
+`.\docs\medir-ram.ps1 -Cenario Repouso -Aquecer 300` mede o Dock e o auxiliar da barra e mostra a mediana, a faixa e o pico do WS privado, o commit e os contadores de handles, GDI e USER. A coluna **cresc.** compara a mediana da primeira metade das amostras com a da segunda, o que revela crescimento sem precisar de horas de observação.
+
+Rode os cenários `Repouso`, `Iniciar`, `Bandeja`, `Miniaturas` e `Fechado` com o mesmo perfil. Guarde as amostras com `-Csv` e compare duas versões com `-CompararCom`:
+
+```powershell
+.\docs\medir-ram.ps1 -Cenario Repouso -Aquecer 300 -Csv .\docs\ram-1.4.9-repouso.csv
+.\docs\medir-ram.ps1 -Cenario Repouso -Aquecer 300 -CompararCom .\docs\ram-1.4.8-repouso.csv
+```
+
+No repouso, espere os cinco minutos de `-Aquecer`. O Pingo devolve o working set logo após iniciar, então uma medição imediata mostra o piso, não o regime de uso.
 
 ## Licença
 
