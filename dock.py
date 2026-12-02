@@ -105,7 +105,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.9"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.10"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -4943,51 +4943,22 @@ class NetworkSymbol(QToolButton):
         self.clicked.connect(self.open_connections)
         self.percent = None
         self.connected = False
-        self.popup = NetworkPopup(self) if WINDOWS_11_OR_LATER and not SHELL_PROTOTYPE else None
-        self.flyout_timer = QTimer(self, interval=15, timeout=self.anchor_connections)
-        self.flyout_deadline = 0.0
-        self.previous_foreground = None
+        # O menu próprio usa a WLAN API, disponível desde o Windows Vista: vale
+        # também no Windows 10. Só o modo shell fica com as Configurações.
+        # Ele nasce no primeiro clique, para não pesar no repouso da barra.
+        self.popup = None
 
     def open_connections(self):
-        if self.popup is not None:
-            self.popup.toggle()
-            return
         if SHELL_PROTOTYPE:
             try:
                 os.startfile("ms-settings:network-wifi")
             except OSError as error:
                 log(f"não foi possível abrir as configurações de rede: {error}")
             return
-        self.previous_foreground = user32.GetForegroundWindow()
-        try:
-            os.startfile("ms-availablenetworks:")
-        except OSError as error:
-            log(f"não foi possível abrir as conexões disponíveis: {error}")
-            return
-        self.flyout_deadline = time.monotonic() + 2
-        self.flyout_timer.start()
-
-    def anchor_connections(self):
-        if time.monotonic() >= self.flyout_deadline:
-            self.flyout_timer.stop()
-            return
-        popup = user32.GetForegroundWindow()
-        if (not popup or popup == self.previous_foreground
-                or window_class(popup) != "Windows.UI.Core.CoreWindow"
-                or process_name(window_pid(popup)) != "shellexperiencehost.exe"):
-            return
-        top = self.window()
-        bar_rect, popup_rect = wintypes.RECT(), wintypes.RECT()
-        if not (user32.GetWindowRect(int(top.winId()), ctypes.byref(bar_rect))
-                and user32.GetWindowRect(popup, ctypes.byref(popup_rect))):
-            return
-        self.flyout_timer.stop()
-        scale = top.devicePixelRatio()
-        anchor = self.mapTo(top, QPoint(0, 0))
-        width = popup_rect.right - popup_rect.left
-        x = min(bar_rect.left + round(anchor.x() * scale), max(bar_rect.left, bar_rect.right - width))
-        y = bar_rect.bottom + round(4 * scale)
-        user32.SetWindowPos(popup, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | 0x0004)
+        if self.popup is None:
+            self.popup = NetworkPopup(self)
+            self.popup.apply_surface(self.window().surface)
+        self.popup.toggle()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -7989,9 +7960,11 @@ class TopBar(QWidget):
             self.battery_percent.setText(f"{status.percent}%")
             self.battery.setToolTip("Bateria carregando" if charging else "Nível da bateria")
         # O sinal do Wi-Fi muda devagar: consultar a cada 8 s só criava processos
-        # netsh à toa. A bateria do computador continua sendo lida a cada 8 s.
+        # netsh à toa. Com o menu de Wi-Fi aberto, volta a consultar sempre, para
+        # a rede conectada não aparecer desatualizada. A bateria segue a cada 8 s.
+        wifi_open = self.network_symbol.popup is not None and self.network_symbol.popup.isVisible()
         if (self.wifi.state() == QProcess.NotRunning
-                and time.monotonic() - self.network_last >= NETWORK_REFRESH_SECS):
+                and (wifi_open or time.monotonic() - self.network_last >= NETWORK_REFRESH_SECS)):
             self.network_last = time.monotonic()
             self.wifi.start("netsh.exe", ["wlan", "show", "interfaces"])
 

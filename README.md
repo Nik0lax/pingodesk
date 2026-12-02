@@ -20,6 +20,11 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.10
+
+- **Menu de Wi-Fi do Pingo no Windows 10.** O clique no ícone de rede abre o painel próprio, com as redes próximas, a rede conectada, o botão de ligar e desligar o Wi-Fi e a opção de esquecer redes. Antes ele só aparecia no Windows 11; no Windows 10 o clique abria o painel nativo.
+- **Sem custo em repouso.** O painel nasce no primeiro clique e devolve a memória ao fechar. Enquanto está aberto, a rede conectada é atualizada a cada 8 segundos.
+
 ## Novidades da versão 1.4.9
 
 - **Menos RAM depois de usar.** Ao fechar o Iniciar, o calendário, as notas, o Wi-Fi, o volume ou a bandeja, o Pingo devolve ao Windows a memória que só aquele painel usou. Antes, abrir o Iniciar uma vez deixava o Dock em ~23 MB até reiniciar; agora ele volta ao repouso em poucos segundos. Veja a [medição](#medição-da-149).
@@ -145,7 +150,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.9.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.10.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
