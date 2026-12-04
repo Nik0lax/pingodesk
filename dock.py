@@ -68,6 +68,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QImage,
+    QImageReader,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -93,6 +94,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QStyle,
     QStyledItemDelegate,
@@ -105,7 +107,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.10"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.11"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -4540,6 +4542,7 @@ class SettingsWindow(QWidget):
         for key, label, glyph, color in (
             ("dock", "Dock", "", "#0a84ff"),
             ("appearance", "Aparência", "", "#8e5cf7"),
+            ("wallpaper", "Papel de parede", "\ue91b", "#168b87"),
             ("displays", "Monitores", "", "#30b0c7"),
             ("general", "Geral", "", "#8e8e93"),
         ):
@@ -4746,6 +4749,149 @@ class SettingsWindow(QWidget):
             card = self.card("Barra superior")
             self.row(card, "Estilo", self.segmented(
                 [(label, value) for value, label in TOP_BAR_SURFACES], bar.surface, bar.set_surface))
+
+    def page_wallpaper(self):
+        from wallpapers import COLLECTION, DEFAULT_POSITION, POSITIONS, collection_image, current_wallpaper, wallpaper_is_managed
+
+        self.wallpaper_choice = None
+        self.wallpaper_original_path = None
+        self.wallpaper_position = DEFAULT_POSITION
+        self.wallpaper_preview = QLabel(alignment=Qt.AlignCenter)
+        self.wallpaper_preview.setAccessibleName("Prévia do papel de parede")
+        self.wallpaper_preview.setMinimumHeight(207)
+        self.page_layout.addWidget(self.wallpaper_preview)
+        gallery = QHBoxLayout()
+        gallery.setSpacing(8)
+        choices = self.wallpaper_choices = QActionGroup(self.wallpaper_preview)
+        for key, (name, _colors) in COLLECTION.items():
+            action = QAction(QIcon(QPixmap.fromImage(collection_image(key, 216, 122))), name, choices)
+            action.setCheckable(True)
+            choices.addAction(action)
+            action.triggered.connect(lambda _checked, item=key: self.select_wallpaper(item))
+            tile = QToolButton()
+            tile.setDefaultAction(action)
+            tile.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            tile.setIconSize(QSize(96, 54))
+            tile.setMinimumHeight(91)
+            tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            tile.setCursor(Qt.PointingHandCursor)
+            tile.setStyleSheet("""
+                QToolButton { border: 1px solid transparent; border-radius: 8px; padding: 5px; }
+                QToolButton:hover { border-color: #8a94a4; }
+                QToolButton:checked { border: 2px solid #0a84ff; }
+            """)
+            gallery.addWidget(tile, 1)
+        self.page_layout.addLayout(gallery)
+        framing = self.card("Enquadramento")
+        framing.setContentsMargins(12, 8, 12, 4)
+        framing.addWidget(self.segmented(
+            [(name, POSITIONS[name]) for name in ("Ajustar", "Preencher", "Centralizar", "Esticar")],
+            self.wallpaper_position, self.change_wallpaper_position), alignment=Qt.AlignLeft)
+        self.wallpaper_framing_hint = QLabel()
+        self.wallpaper_framing_hint.setObjectName("settingsCaption")
+        self.wallpaper_framing_hint.setWordWrap(True)
+        framing.addWidget(self.wallpaper_framing_hint)
+        controls = QHBoxLayout()
+        controls.addWidget(self.button("Escolher imagem…", self.pick_wallpaper))
+        controls.addStretch()
+        self.wallpaper_apply = self.button("Aplicar", self.apply_selected_wallpaper)
+        controls.addWidget(self.wallpaper_apply)
+        self.page_layout.addLayout(controls)
+        self.wallpaper_status = QLabel()
+        self.wallpaper_status.setWordWrap(True)
+        self.wallpaper_status.setObjectName("settingsCaption")
+        self.page_layout.addWidget(self.wallpaper_status)
+        self.wallpaper_managed = wallpaper_is_managed()
+        current = current_wallpaper()
+        image = QImage(str(current)) if current else QImage()
+        if image.isNull():
+            choices.actions()[0].trigger()
+        else:
+            self.select_wallpaper(image, original_path=current)
+
+    def select_wallpaper(self, choice, *, original_path=None):
+        self.wallpaper_choice = choice
+        self.wallpaper_original_path = original_path
+        self.update_wallpaper_preview()
+        self.wallpaper_apply.setEnabled(not self.wallpaper_managed)
+        self.wallpaper_status.setText("O fundo da área de trabalho é gerenciado pela organização."
+                                      if self.wallpaper_managed else "")
+
+    def change_wallpaper_position(self, position):
+        self.wallpaper_position = position
+        self.update_wallpaper_preview()
+        if not self.wallpaper_managed:
+            self.wallpaper_status.setText("")
+
+    def update_wallpaper_preview(self):
+        from wallpapers import POSITIONS, collection_image, wallpaper_preview
+
+        choice = self.wallpaper_choice
+        if choice is None:
+            return
+        image = collection_image(choice, 608, 342) if isinstance(choice, str) else choice
+        image_size = QSize(3840, 2160) if isinstance(choice, str) else image.size()
+        screen = QGuiApplication.primaryScreen()
+        monitor_size = screen.geometry().size() * screen.devicePixelRatio()
+        preview = wallpaper_preview(image, image_size, monitor_size, self.wallpaper_position)
+        self.wallpaper_preview.setPixmap(QPixmap.fromImage(preview))
+        position = self.wallpaper_position
+        same_ratio = abs(image_size.width() / image_size.height()
+                         - monitor_size.width() / monitor_size.height()) < 0.01
+        if position == POSITIONS["Centralizar"]:
+            crops = image_size.width() > monitor_size.width() or image_size.height() > monitor_size.height()
+            hint = ("A imagem é maior que a tela e terá cortes. Use Ajustar para vê-la inteira."
+                    if crops else "Mantém o tamanho original da imagem no centro da tela.")
+        elif position == POSITIONS["Preencher"] and not same_ratio:
+            hint = "Cobre a tela e corta as bordas. Use Ajustar para vê-la inteira."
+        elif position == POSITIONS["Esticar"] and not same_ratio:
+            hint = "Cobre a tela inteira alterando as proporções da imagem."
+        else:
+            hint = "A imagem inteira fica visível na prévia do monitor principal."
+        self.wallpaper_framing_hint.setText(hint)
+
+    def pick_wallpaper(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Escolher papel de parede", "", "Imagens (*.jpg *.jpeg *.png *.bmp *.webp)")
+        if not path:
+            return
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.width() > 3840 or size.height() > 3840:
+            reader.setScaledSize(size.scaled(3840, 3840, Qt.KeepAspectRatio))
+        image = reader.read()
+        if image.isNull():
+            self.wallpaper_status.setText("Não foi possível abrir a imagem escolhida.")
+            return
+        selection = self.wallpaper_choices.checkedAction()
+        if selection is not None:
+            selection.setChecked(False)
+        self.select_wallpaper(image)
+
+    def apply_selected_wallpaper(self):
+        from wallpapers import apply_wallpaper, collection_image, set_wallpaper
+
+        choice = self.wallpaper_choice
+        key = choice if isinstance(choice, str) else None
+        try:
+            if self.wallpaper_original_path is not None:
+                set_wallpaper(self.wallpaper_original_path, self.wallpaper_position)
+            else:
+                image = collection_image(key) if key else choice
+                self.wallpaper_original_path = apply_wallpaper(
+                    DATA_DIR / "wallpapers", image, key, self.wallpaper_position)
+        except PermissionError as error:
+            self.wallpaper_status.setText(str(error))
+        except OSError:
+            self.wallpaper_status.setText("O Windows não conseguiu aplicar o papel de parede.")
+        else:
+            self.group.cfg["wallpaper"] = {
+                "path": str(self.wallpaper_original_path),
+                "position": self.wallpaper_position,
+            }
+            self.group.save()
+            self.wallpaper_status.setText("Papel de parede aplicado. O Pingo reaplica ao iniciar.")
 
     def screen_label(self, number, screen):
         label = f"Monitor {number}"
@@ -8206,6 +8352,25 @@ class WelcomeDialog(QDialog):
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 16, 16)
 
 
+def restore_wallpaper(preference) -> None:
+    from wallpapers import POSITIONS, set_wallpaper
+
+    path = preference.get("path")
+    position = preference.get("position")
+    if not isinstance(path, str) or type(position) is not int or position not in POSITIONS.values():
+        return
+    file = Path(path)
+    if not file.is_file():
+        log("papel de parede salvo não encontrado")
+        return
+    try:
+        set_wallpaper(file, position)
+    except OSError as error:
+        log(f"não foi possível reaplicar o papel de parede salvo: {error}")
+    else:
+        log("papel de parede salvo reaplicado na inicialização")
+
+
 def main() -> None:
     if "--selftest" in sys.argv:
         sys.exit(selftest())
@@ -8249,6 +8414,10 @@ def main() -> None:
             log(f"não foi possível iniciar o controle da barra do Windows: {error}")
     if not group.cfg["welcome_seen"]:
         QTimer.singleShot(250, group.show_welcome)
+    wallpaper = group.cfg.get("wallpaper")
+    if isinstance(wallpaper, dict) and not (TRAY_PREVIEW or SHELL_PROTOTYPE):
+        QTimer.singleShot(1200, lambda: threading.Thread(
+            target=restore_wallpaper, args=(wallpaper,), daemon=True).start())
     sys.exit(app.exec())
 
 
