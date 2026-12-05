@@ -6,23 +6,58 @@ from pathlib import Path
 import uuid
 import winreg
 
-from PySide6.QtCore import QIODevice, QRectF, QSaveFile, Qt
-from PySide6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QRadialGradient
+from PySide6.QtCore import QIODevice, QRectF, QSaveFile, QSize, Qt
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 
 
 COLLECTION = {
-    "mare": ("Maré", ("#092038", "#173e56", "#105176", "#46a4a2", "#a3dfd3")),
-    "crepusculo": ("Crepúsculo", ("#1c1534", "#442b58", "#69405b", "#c77176", "#fac591")),
-    "neblina": ("Neblina", ("#bacbd5", "#ebebec", "#7d9da7", "#b9cfd0", "#f8ead7")),
+    "abstract background.jpg": "Abstrato",
+    "apple shining.png": "Brilho",
+    "daylight-landscape.jpg": "Luz do dia",
+    "dramatic-scenery.jpg": "Paisagem dramática",
+    "lion-green.jpg": "Leão",
+    "mont-blanc-massif.jpg": "Mont Blanc",
+    "moon.jpg": "Lua",
+    "snow mountains.jpg": "Montanhas nevadas",
+    "starry-sky-green.jpg": "Céu estrelado",
 }
+COLLECTION_DIR = Path(__file__).resolve().parent / "assets" / "wallpapers"
 POSITIONS = {"Centralizar": 0, "Esticar": 2, "Ajustar": 3, "Preencher": 4}
 DEFAULT_POSITION = POSITIONS["Ajustar"]
+DEFAULT_BACKGROUND = "#202124"
 
 
-def wallpaper_preview(image, image_size, monitor_size, position):
-    preview_size = monitor_size.scaled(348, 196, Qt.KeepAspectRatio)
-    preview = QImage(preview_size, QImage.Format_RGB32)
-    preview.fill(QColor("#202124"))
+def read_wallpaper(path, limit=None):
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if limit is not None and max(size.width(), size.height()) > limit:
+        reader.setScaledSize(size.scaled(limit, limit, Qt.KeepAspectRatio))
+    image = reader.read()
+    if image.isNull():
+        return image, QSize()
+    if not size.isValid():
+        size = image.size()
+    elif (size.width() > size.height()) != (image.width() > image.height()):
+        size.transpose()
+    return image, size
+
+
+def read_wallpaper_preview(path, limit):
+    if path.parent == COLLECTION_DIR:
+        cached = COLLECTION_DIR / "previews" / f"{path.name}.jpg"
+        if cached.is_file():
+            size = QImageReader(str(path)).size()
+            image, _ = read_wallpaper(cached, limit)
+            if size.isValid() and not image.isNull():
+                return image, size
+    return read_wallpaper(path, limit)
+
+
+def render_wallpaper(image, image_size, monitor_size, output_size, position,
+                     zoom=100, horizontal=0, vertical=0, background=DEFAULT_BACKGROUND):
+    canvas = QImage(output_size, QImage.Format_RGB32)
+    canvas.fill(QColor(background))
     if position == POSITIONS["Esticar"]:
         size = monitor_size
     elif position == POSITIONS["Centralizar"]:
@@ -30,49 +65,20 @@ def wallpaper_preview(image, image_size, monitor_size, position):
     else:
         mode = Qt.KeepAspectRatioByExpanding if position == POSITIONS["Preencher"] else Qt.KeepAspectRatio
         size = image_size.scaled(monitor_size, mode)
-    width = size.width() * preview.width() / monitor_size.width()
-    height = size.height() * preview.height() / monitor_size.height()
-    painter = QPainter(preview)
+    width = size.width() * canvas.width() / monitor_size.width() * zoom / 100
+    height = size.height() * canvas.height() / monitor_size.height() * zoom / 100
+    left = (canvas.width() - width) / 2 + horizontal * canvas.width() / 200
+    top = (canvas.height() - height) / 2 + vertical * canvas.height() / 200
+    painter = QPainter(canvas)
     painter.setRenderHint(QPainter.SmoothPixmapTransform)
-    painter.drawImage(QRectF((preview.width() - width) / 2, (preview.height() - height) / 2,
-                             width, height), image)
+    painter.drawImage(QRectF(left, top, width, height), image)
     painter.end()
-    return preview
+    return canvas
 
 
-def collection_image(key, width=3840, height=2160):
-    _, (sky_top, sky_bottom, ridge_dark, ridge_light, glow) = COLLECTION[key]
-    image = QImage(width, height, QImage.Format_RGB32)
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.scale(width / 1600, height / 900)
-    sky = QLinearGradient(0, 0, 820, 900)
-    sky.setColorAt(0, QColor(sky_top))
-    sky.setColorAt(1, QColor(sky_bottom))
-    painter.fillRect(QRectF(0, 0, 1600, 900), sky)
-    halo = QRadialGradient(1120, 285, 640)
-    halo_color = QColor(glow)
-    halo_color.setAlpha(148)
-    halo.setColorAt(0, halo_color)
-    halo_color.setAlpha(0)
-    halo.setColorAt(1, halo_color)
-    painter.fillRect(QRectF(0, 0, 1600, 900), halo)
-
-    for offset, strength in ((0, 0.37), (118, 0.64), (243, 1.0)):
-        ridge = QPainterPath()
-        ridge.moveTo(-30, 481 + offset)
-        ridge.cubicTo(275, 437 + offset, 408, 690 + offset, 733, 571 + offset)
-        ridge.cubicTo(1029, 465 + offset, 1224, 225 + offset, 1630, 376 + offset)
-        ridge.lineTo(1630, 930)
-        ridge.lineTo(-30, 930)
-        ridge.closeSubpath()
-        gradient = QLinearGradient(390, 835, 1270, 385 + offset / 2)
-        gradient.setColorAt(0, QColor(ridge_dark))
-        gradient.setColorAt(1, QColor(ridge_light))
-        painter.setOpacity(strength)
-        painter.fillPath(ridge, gradient)
-    painter.end()
-    return image
+def wallpaper_preview(image, image_size, monitor_size, position, **framing):
+    return render_wallpaper(image, image_size, monitor_size,
+                            monitor_size.scaled(348, 196, Qt.KeepAspectRatio), position, **framing)
 
 
 def wallpaper_is_managed():
@@ -138,16 +144,15 @@ def set_wallpaper(path: Path, position):
             ole.CoUninitialize()
 
 
-def apply_wallpaper(directory: Path, image: QImage, collection_key=None, position=DEFAULT_POSITION):
+def apply_wallpaper(directory: Path, image: QImage, position=DEFAULT_POSITION):
     if wallpaper_is_managed():
         raise PermissionError("O fundo da área de trabalho é gerenciado pela organização.")
     directory.mkdir(parents=True, exist_ok=True)
-    name = collection_key or f"foto-{uuid.uuid4().hex}"
-    path = directory / f"{name}.bmp"
+    path = directory / f"foto-{uuid.uuid4().hex}.png"
     output = QSaveFile(str(path))
     if not output.open(QIODevice.WriteOnly):
         raise OSError(output.errorString())
-    if not image.save(output, "BMP"):
+    if not image.save(output, "PNG"):
         output.cancelWriting()
         raise OSError("Não foi possível gravar a imagem do papel de parede.")
     if not output.commit():

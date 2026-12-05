@@ -85,6 +85,8 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFileIconProvider,
     QGraphicsDropShadowEffect,
+    QColorDialog,
+    QComboBox,
     QGridLayout,
     QHeaderView,
     QHBoxLayout,
@@ -107,7 +109,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.11"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.12"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -781,7 +783,7 @@ def migrate_from_macdock() -> None:
 # Configuração
 # --------------------------------------------------------------------------
 DEFAULT_CONFIG = {
-    "top_bar_style": "transparent",
+    "top_bar_style": "dock",
     "icon_size": 56,
     "magnification": 1.85,
     "magnify": True,
@@ -1600,16 +1602,26 @@ PANEL_RADIUS = 18
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
 
 
-def paint_dock_surface(painter, rect, palette, *, blurred=False):
+def paint_dock_surface(painter, rect, palette, *, blurred=False, radius=PANEL_RADIUS, opacity=None):
     path = QPainterPath()
-    path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), PANEL_RADIUS, PANEL_RADIUS)
-    painter.fillPath(path, palette["panel_blur" if blurred else "panel"])
+    if radius:
+        path.addRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+    else:
+        path.addRect(rect)
+    base = QColor(palette["panel_blur" if blurred else "panel"])
+    if opacity is not None:
+        base.setAlpha(opacity)
+    painter.fillPath(path, base)
     gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
     gradient.setColorAt(0, palette["grad_top"])
     gradient.setColorAt(1, palette["grad_bottom"])
     painter.fillPath(path, gradient)
     painter.setPen(QPen(palette["border"], 1))
-    painter.drawPath(path)
+    if radius:
+        painter.drawPath(path)
+    else:
+        y = rect.bottom() - 0.5
+        painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
 
 
 class BlurBehind(QWidget):
@@ -2323,7 +2335,13 @@ POPUP_COLORS = {
     "black": ("#141414", 255, "#3a3a3a", "#f4f5f7", "#434343", "#dadada"),
     "white": ("#ffffff", 255, "#d5d9e0", "#252a32", "#dde1e7", "#67748a"),
     "glass": ("#343943", 157, "#717784", "#f4f5f7", "#646b79", "#d8e0ed"),
+    "dock-dark": ("#242426", 196, "#626268", "#f5f5f5", "#55555b", "#d0d0d4"),
+    "dock-light": ("#f6f6f8", 225, "#bcbcc1", "#252a32", "#d7d7dc", "#64646e"),
 }
+
+
+def surface_uses_dark_ink(surface):
+    return surface in ("white", "dock-light")
 
 
 class BarPopup(QWidget):
@@ -2333,6 +2351,7 @@ class BarPopup(QWidget):
         super().__init__(parent, flags | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.surface = "transparent"
+        self.linked_blur = False
         self.frost = None
 
     def apply_surface(self, surface):
@@ -2343,7 +2362,9 @@ class BarPopup(QWidget):
     def sync_frost(self):
         # No Windows 11 o desfoque do DWM sai retangular (cantos retos atrás do
         # popup arredondado), como no dock: fica só a superfície translúcida.
-        if self.surface == "glass" and self.isVisible() and DOCK_BLUR_SUPPORTED:
+        use_blur = self.surface == "glass" or (
+            self.surface in ("dock-light", "dock-dark") and self.linked_blur)
+        if use_blur and self.isVisible() and DOCK_BLUR_SUPPORTED:
             if self.frost is None:
                 self.frost = BlurBehind(radius=self.corner_radius)
             self.frost.place(self.geometry(), int(self.winId()))
@@ -2356,27 +2377,13 @@ class BarPopup(QWidget):
         self.sync_frost()
 
     def paint_glass(self):
-        """Mesma tinta do vidro fosco da barra superior e do dock: grafite, brilho
-        em degradê e borda clara. Sem desfoque por trás (Windows 11), o fundo cobre
-        mais para o texto da área de trabalho não atravessar o popup."""
-        palette = THEMES["dark"]
-        blurred = self.frost is not None and self.frost.isVisible()
-        base = QColor(palette["panel_blur" if blurred else "panel"])
-        if not blurred:
-            base.setAlpha(196)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, self.corner_radius, self.corner_radius)
+        light = surface_uses_dark_ink(self.surface)
+        palette = THEMES["light" if light else "dark"]
+        blurred = bool(self.frost and self.frost.isVisible() and self.frost.blur_on)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillPath(path, base)
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        gradient.setColorAt(0, palette["grad_top"])
-        gradient.setColorAt(0.18, palette["grad_bottom"])
-        gradient.setColorAt(1, palette["grad_bottom"])
-        painter.fillPath(path, gradient)
-        painter.setPen(QPen(palette["border"], 1))
-        painter.drawPath(path)
+        paint_dock_surface(painter, QRectF(self.rect()), palette, blurred=blurred,
+                           radius=self.corner_radius, opacity=None if blurred else 225 if light else 196)
 
     def disable_native_frame(self):
         """O DWM do Windows 11 desenha sombra e cantos retos em popups que recebem
@@ -2400,7 +2407,7 @@ class BarPopup(QWidget):
         super().hideEvent(event)
 
     def paintEvent(self, _event):
-        if self.surface == "glass":
+        if self.surface in ("glass", "dock-dark", "dock-light"):
             self.paint_glass()
             return
         background, alpha, border, *_ = POPUP_COLORS[self.surface]
@@ -3187,9 +3194,12 @@ class StartLauncher(BarPopup):
         self.open_animation.stop()
         self.setWindowOpacity(1)
         self.dock.menu_open = False
-        for item in self.decorated_items.values():
-            item.setIcon(0, self.generic_icon)
+        self.search_timer.stop()
+        self.catalog_refresh.stop()
         self.decorated_items.clear()
+        # A árvore é reconstruída na abertura; mantenha só o catálogo e o cache de ícones.
+        with QSignalBlocker(self.apps.verticalScrollBar()):
+            self.apps.clear()
         super().hideEvent(event)
 
 class Dock(QWidget):
@@ -4595,6 +4605,13 @@ class SettingsWindow(QWidget):
             }}
             QPushButton#settingsButton:hover {{ background: {"#f2f2f4" if light else "rgba(255,255,255,44)"}; }}
             QPushButton#settingsButton:disabled {{ color: {caption}; }}
+            QComboBox#settingsStyle {{
+                background: {sidebar}; border: 1px solid {line};
+                border-radius: 6px; padding: 4px 8px;
+            }}
+            QComboBox#settingsStyle QAbstractItemView {{
+                background: {card}; selection-background-color: #0a84ff; selection-color: white;
+            }}
             {panel_scrollbar_style(light)}
         """)
         for _, item in self.sidebar_items:
@@ -4611,6 +4628,8 @@ class SettingsWindow(QWidget):
         self.show_page(self.current_page)
 
     def show_page(self, key):
+        if self.current_page == "wallpaper" and hasattr(self, "wallpaper_image"):
+            self.wallpaper_image = QImage()
         self.current_page = key
         for name, item in self.sidebar_items:
             item.setChecked(name == key)
@@ -4747,151 +4766,233 @@ class SettingsWindow(QWidget):
         bar = self.group.top_bar
         if bar is not None:
             card = self.card("Barra superior")
-            self.row(card, "Estilo", self.segmented(
-                [(label, value) for value, label in TOP_BAR_SURFACES], bar.surface, bar.set_surface))
+            styles = QComboBox()
+            styles.setObjectName("settingsStyle")
+            styles.setAccessibleName("Estilo da barra superior")
+            for value, label in TOP_BAR_SURFACES:
+                styles.addItem(label, value)
+            styles.setCurrentIndex(styles.findData(bar.surface))
+            styles.activated.connect(lambda index: bar.set_surface(styles.itemData(index)))
+            self.row(card, "Estilo", styles)
 
     def page_wallpaper(self):
-        from wallpapers import COLLECTION, DEFAULT_POSITION, POSITIONS, collection_image, current_wallpaper, wallpaper_is_managed
+        from wallpapers import (COLLECTION, COLLECTION_DIR, DEFAULT_BACKGROUND, DEFAULT_POSITION,
+                                POSITIONS, current_wallpaper, read_wallpaper_preview, wallpaper_is_managed)
 
-        self.wallpaper_choice = None
-        self.wallpaper_original_path = None
+        self.wallpaper_source = None
+        self.wallpaper_image = QImage()
         self.wallpaper_position = DEFAULT_POSITION
+        self.wallpaper_background = DEFAULT_BACKGROUND
+        current = current_wallpaper()
+        saved = self.group.cfg.get("wallpaper")
+        saved = saved if isinstance(saved, dict) and current and str(current) == saved.get("path") else {}
+        saved_position = saved.get("framing_position", saved.get("position"))
+        if saved_position in POSITIONS.values():
+            self.wallpaper_position = saved_position
+        if isinstance(saved.get("background"), str) and QColor(saved["background"]).isValid():
+            self.wallpaper_background = saved["background"]
+
         self.wallpaper_preview = QLabel(alignment=Qt.AlignCenter)
         self.wallpaper_preview.setAccessibleName("Prévia do papel de parede")
-        self.wallpaper_preview.setMinimumHeight(207)
+        self.wallpaper_preview.setMinimumHeight(205)
         self.page_layout.addWidget(self.wallpaper_preview)
-        gallery = QHBoxLayout()
+        gallery_content = QWidget()
+        gallery = QHBoxLayout(gallery_content)
+        gallery.setContentsMargins(0, 0, 0, 0)
         gallery.setSpacing(8)
         choices = self.wallpaper_choices = QActionGroup(self.wallpaper_preview)
-        for key, (name, _colors) in COLLECTION.items():
-            action = QAction(QIcon(QPixmap.fromImage(collection_image(key, 216, 122))), name, choices)
+        self.wallpaper_actions = {}
+        for filename, name in COLLECTION.items():
+            source = COLLECTION_DIR / filename
+            image, size = read_wallpaper_preview(source, 240)
+            action = QAction(QIcon(QPixmap.fromImage(image)), name, choices)
+            action.setToolTip(f"{name} · {size.width()} × {size.height()}")
+            action.setEnabled(not image.isNull())
             action.setCheckable(True)
             choices.addAction(action)
-            action.triggered.connect(lambda _checked, item=key: self.select_wallpaper(item))
+            self.wallpaper_actions[source] = action
+            action.triggered.connect(lambda _checked, path=source: self.select_wallpaper(path))
             tile = QToolButton()
             tile.setDefaultAction(action)
             tile.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-            tile.setIconSize(QSize(96, 54))
-            tile.setMinimumHeight(91)
+            tile.setIconSize(QSize(120, 68))
+            tile.setMinimumHeight(90)
             tile.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             tile.setCursor(Qt.PointingHandCursor)
             tile.setStyleSheet("""
-                QToolButton { border: 1px solid transparent; border-radius: 8px; padding: 5px; }
+                QToolButton { border: 1px solid transparent; border-radius: 8px; padding: 4px; }
                 QToolButton:hover { border-color: #8a94a4; }
                 QToolButton:checked { border: 2px solid #0a84ff; }
             """)
-            gallery.addWidget(tile, 1)
-        self.page_layout.addLayout(gallery)
-        framing = self.card("Enquadramento")
-        framing.setContentsMargins(12, 8, 12, 4)
-        framing.addWidget(self.segmented(
-            [(name, POSITIONS[name]) for name in ("Ajustar", "Preencher", "Centralizar", "Esticar")],
-            self.wallpaper_position, self.change_wallpaper_position), alignment=Qt.AlignLeft)
-        self.wallpaper_framing_hint = QLabel()
-        self.wallpaper_framing_hint.setObjectName("settingsCaption")
-        self.wallpaper_framing_hint.setWordWrap(True)
-        framing.addWidget(self.wallpaper_framing_hint)
-        controls = QHBoxLayout()
-        controls.addWidget(self.button("Escolher imagem…", self.pick_wallpaper))
-        controls.addStretch()
+            gallery.addWidget(tile)
+        gallery.addStretch()
+        strip = QScrollArea()
+        strip.setFrameShape(QScrollArea.NoFrame)
+        strip.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        strip.setWidgetResizable(True)
+        strip.setFixedHeight(112)
+        strip.setAccessibleName("Coleção de papéis de parede")
+        strip.setWidget(gallery_content)
+        scrollbar_ink = "#a1a1aa" if self.light() else "#686870"
+        strip.setStyleSheet(f"""
+            QScrollArea {{ background: transparent; }}
+            QScrollBar:horizontal {{ background: transparent; height: 8px; }}
+            QScrollBar::handle:horizontal {{ background: {scrollbar_ink}; min-width: 24px; border-radius: 4px; }}
+            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+            QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
+        """)
+        strip.viewport().setAutoFillBackground(False)
+        gallery_content.setAutoFillBackground(False)
+        self.card("Coleção 4K e 5K").addWidget(strip)
+        actions = QHBoxLayout()
+        actions.addWidget(self.button("Escolher imagem…", self.pick_wallpaper))
+        actions.addStretch()
         self.wallpaper_apply = self.button("Aplicar", self.apply_selected_wallpaper)
-        controls.addWidget(self.wallpaper_apply)
-        self.page_layout.addLayout(controls)
+        self.wallpaper_apply.setEnabled(False)
+        actions.addWidget(self.wallpaper_apply)
+        self.page_layout.addLayout(actions)
         self.wallpaper_status = QLabel()
         self.wallpaper_status.setWordWrap(True)
         self.wallpaper_status.setObjectName("settingsCaption")
         self.page_layout.addWidget(self.wallpaper_status)
-        self.wallpaper_managed = wallpaper_is_managed()
-        current = current_wallpaper()
-        image = QImage(str(current)) if current else QImage()
-        if image.isNull():
-            choices.actions()[0].trigger()
-        else:
-            self.select_wallpaper(image, original_path=current)
+        framing = self.card("Enquadramento")
+        framing.addWidget(self.segmented(list(POSITIONS.items()), self.wallpaper_position,
+                                        self.change_wallpaper_position), alignment=Qt.AlignLeft)
+        self.wallpaper_sliders = {}
+        for key, label, minimum, maximum, default in (
+            ("zoom", "Zoom", 100, 250, 100),
+            ("horizontal", "Horizontal", -100, 100, 0),
+            ("vertical", "Vertical", -100, 100, 0),
+        ):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(minimum, maximum)
+            slider.setAccessibleName(label)
+            value = saved.get(key)
+            slider.setValue(value if type(value) is int else default)
+            number = QLabel()
+            number.setMinimumWidth(48)
+            number.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            number.setText(f"{slider.value()}%")
+            slider.valueChanged.connect(lambda value, output=number: output.setText(f"{value}%"))
+            slider.valueChanged.connect(self.update_wallpaper_preview)
+            self.wallpaper_sliders[key] = slider
+            row.addWidget(slider, 1)
+            row.addWidget(number)
+            framing.addLayout(row)
+        controls = QHBoxLayout()
+        controls.addWidget(self.button("Cor de fundo…", self.pick_wallpaper_color))
+        controls.addWidget(self.button("Redefinir ajustes", self.reset_wallpaper_framing))
+        controls.addStretch()
+        framing.addLayout(controls)
 
-    def select_wallpaper(self, choice, *, original_path=None):
-        self.wallpaper_choice = choice
-        self.wallpaper_original_path = original_path
+        self.wallpaper_managed = wallpaper_is_managed()
+        source = Path(saved["source"]) if isinstance(saved.get("source"), str) else current
+        if not (source and self.select_wallpaper(source)) and self.wallpaper_actions:
+            next(iter(self.wallpaper_actions.values())).trigger()
+
+    def select_wallpaper(self, source):
+        from wallpapers import read_wallpaper_preview
+
+        image, original_size = read_wallpaper_preview(source, 800)
+        if image.isNull():
+            self.wallpaper_status.setText("Não foi possível abrir a imagem escolhida.")
+            return False
+        self.wallpaper_source = source
+        self.wallpaper_image = image
+        self.wallpaper_image_size = original_size
+        selected = self.wallpaper_actions.get(source)
+        self.wallpaper_choices.setExclusive(False)
+        for action in self.wallpaper_choices.actions():
+            action.setChecked(action is selected)
+        self.wallpaper_choices.setExclusive(True)
         self.update_wallpaper_preview()
         self.wallpaper_apply.setEnabled(not self.wallpaper_managed)
         self.wallpaper_status.setText("O fundo da área de trabalho é gerenciado pela organização."
                                       if self.wallpaper_managed else "")
+        return True
 
     def change_wallpaper_position(self, position):
         self.wallpaper_position = position
         self.update_wallpaper_preview()
-        if not self.wallpaper_managed:
-            self.wallpaper_status.setText("")
 
-    def update_wallpaper_preview(self):
-        from wallpapers import POSITIONS, collection_image, wallpaper_preview
+    def wallpaper_framing(self):
+        return {**{key: slider.value() for key, slider in self.wallpaper_sliders.items()},
+                "background": self.wallpaper_background}
 
-        choice = self.wallpaper_choice
-        if choice is None:
-            return
-        image = collection_image(choice, 608, 342) if isinstance(choice, str) else choice
-        image_size = QSize(3840, 2160) if isinstance(choice, str) else image.size()
+    @staticmethod
+    def wallpaper_monitor_size():
         screen = QGuiApplication.primaryScreen()
-        monitor_size = screen.geometry().size() * screen.devicePixelRatio()
-        preview = wallpaper_preview(image, image_size, monitor_size, self.wallpaper_position)
+        return screen.geometry().size() * screen.devicePixelRatio()
+
+    def update_wallpaper_preview(self, _value=None):
+        from wallpapers import wallpaper_preview
+
+        if self.wallpaper_image.isNull():
+            return
+        preview = wallpaper_preview(self.wallpaper_image, self.wallpaper_image_size,
+                                    self.wallpaper_monitor_size(), self.wallpaper_position,
+                                    **self.wallpaper_framing())
         self.wallpaper_preview.setPixmap(QPixmap.fromImage(preview))
-        position = self.wallpaper_position
-        same_ratio = abs(image_size.width() / image_size.height()
-                         - monitor_size.width() / monitor_size.height()) < 0.01
-        if position == POSITIONS["Centralizar"]:
-            crops = image_size.width() > monitor_size.width() or image_size.height() > monitor_size.height()
-            hint = ("A imagem é maior que a tela e terá cortes. Use Ajustar para vê-la inteira."
-                    if crops else "Mantém o tamanho original da imagem no centro da tela.")
-        elif position == POSITIONS["Preencher"] and not same_ratio:
-            hint = "Cobre a tela e corta as bordas. Use Ajustar para vê-la inteira."
-        elif position == POSITIONS["Esticar"] and not same_ratio:
-            hint = "Cobre a tela inteira alterando as proporções da imagem."
-        else:
-            hint = "A imagem inteira fica visível na prévia do monitor principal."
-        self.wallpaper_framing_hint.setText(hint)
+        if not self.wallpaper_managed:
+            self.wallpaper_status.setText("Prévia no formato do monitor principal.")
+
+    def pick_wallpaper_color(self):
+        color = QColorDialog.getColor(QColor(self.wallpaper_background), self, "Cor de fundo")
+        if color.isValid():
+            self.wallpaper_background = color.name()
+            self.update_wallpaper_preview()
+
+    def reset_wallpaper_framing(self):
+        from wallpapers import DEFAULT_BACKGROUND
+
+        self.wallpaper_background = DEFAULT_BACKGROUND
+        for key, slider in self.wallpaper_sliders.items():
+            slider.setValue(100 if key == "zoom" else 0)
+        self.update_wallpaper_preview()
 
     def pick_wallpaper(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Escolher papel de parede", "", "Imagens (*.jpg *.jpeg *.png *.bmp *.webp)")
-        if not path:
-            return
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        size = reader.size()
-        if size.width() > 3840 or size.height() > 3840:
-            reader.setScaledSize(size.scaled(3840, 3840, Qt.KeepAspectRatio))
-        image = reader.read()
-        if image.isNull():
-            self.wallpaper_status.setText("Não foi possível abrir a imagem escolhida.")
-            return
-        selection = self.wallpaper_choices.checkedAction()
-        if selection is not None:
-            selection.setChecked(False)
-        self.select_wallpaper(image)
+        if path:
+            self.select_wallpaper(Path(path))
 
     def apply_selected_wallpaper(self):
-        from wallpapers import apply_wallpaper, collection_image, set_wallpaper
+        from wallpapers import (DEFAULT_BACKGROUND, POSITIONS, apply_wallpaper, read_wallpaper,
+                                render_wallpaper, set_wallpaper)
 
-        choice = self.wallpaper_choice
-        key = choice if isinstance(choice, str) else None
+        source = self.wallpaper_source
+        if source is None:
+            return
+        framing = self.wallpaper_framing()
+        use_original = (framing == dict(zoom=100, horizontal=0, vertical=0, background=DEFAULT_BACKGROUND)
+                        and source.suffix.casefold() in (".jpg", ".jpeg", ".png", ".bmp"))
+        position = self.wallpaper_position
         try:
-            if self.wallpaper_original_path is not None:
-                set_wallpaper(self.wallpaper_original_path, self.wallpaper_position)
+            if use_original:
+                set_wallpaper(source, position)
+                applied = source
             else:
-                image = collection_image(key) if key else choice
-                self.wallpaper_original_path = apply_wallpaper(
-                    DATA_DIR / "wallpapers", image, key, self.wallpaper_position)
+                image, size = read_wallpaper(source)
+                if image.isNull():
+                    raise OSError("Imagem indisponível.")
+                monitor = self.wallpaper_monitor_size()
+                output = monitor.scaled(3840, 3840, Qt.KeepAspectRatio)
+                rendered = render_wallpaper(image, size, monitor, output, position, **framing)
+                position = POSITIONS["Esticar"]
+                applied = apply_wallpaper(DATA_DIR / "wallpapers", rendered, position)
         except PermissionError as error:
             self.wallpaper_status.setText(str(error))
         except OSError:
             self.wallpaper_status.setText("O Windows não conseguiu aplicar o papel de parede.")
         else:
             self.group.cfg["wallpaper"] = {
-                "path": str(self.wallpaper_original_path),
-                "position": self.wallpaper_position,
+                "path": str(applied), "source": str(source), "position": position,
+                "framing_position": self.wallpaper_position, **framing,
             }
             self.group.save()
-            self.wallpaper_status.setText("Papel de parede aplicado. O Pingo reaplica ao iniciar.")
+            self.wallpaper_status.setText("Papel de parede aplicado.")
 
     def screen_label(self, number, screen):
         label = f"Monitor {number}"
@@ -5103,7 +5204,7 @@ class NetworkSymbol(QToolButton):
             return
         if self.popup is None:
             self.popup = NetworkPopup(self)
-            self.popup.apply_surface(self.window().surface)
+            self.window().apply_popup_surface(self.popup)
         self.popup.toggle()
 
     def paintEvent(self, event):
@@ -5802,7 +5903,7 @@ class NetworkPopup(BarPopup):
     def apply_surface(self, surface):
         super().apply_surface(surface)
         _, _, border, foreground, rail, _ = POPUP_COLORS[surface]
-        light = surface == "white"
+        light = surface_uses_dark_ink(surface)
         button_fill, button_hover, button_pressed = panel_control_colors(light)
         danger = "#a52532" if light else "#ff9aa2"
         disabled_ink = "#676b73" if light else "#b1b4bd"
@@ -6458,7 +6559,7 @@ class BackgroundTray(BarPopup):
     def apply_surface(self, surface):
         super().apply_surface(surface)
         foreground = POPUP_COLORS[surface][3]
-        thumb = "rgba(28, 34, 45, 135)" if surface == "white" else "rgba(255, 255, 255, 135)"
+        thumb = "rgba(28, 34, 45, 135)" if surface_uses_dark_ink(surface) else "rgba(255, 255, 255, 135)"
         self.setStyleSheet(f"""
             QLabel {{ color: {foreground}; font-size: 11px; }}
             QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
@@ -6679,7 +6780,7 @@ class BackgroundTray(BarPopup):
             self.action_menu.close()
         menu = QMenu(self)
         self.action_menu = menu
-        menu.setStyleSheet(MENU_STYLE_LIGHT if self.surface == "white" else MENU_STYLE)
+        menu.setStyleSheet(MENU_STYLE_LIGHT if surface_uses_dark_ink(self.surface) else MENU_STYLE)
         menu.addAction(label.replace("&", "&&")).setEnabled(False)
         menu.addSeparator()
         for hwnd in windows:
@@ -6757,6 +6858,12 @@ class VolumePopup(BarPopup):
             QSlider::add-page:vertical {{ background: {fill}; border-radius: 2px; }}
             QSlider::handle:vertical {{ background: {foreground}; height: 13px; margin: 0 -4px; border-radius: 6px; }}
         """)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.parentWidget().popup is self:
+            self.parentWidget().popup = None
+        self.deleteLater()
 
     def display(self, state):
         self.slider.setEnabled(state is not None)
@@ -7002,14 +7109,14 @@ class VolumeButton(QToolButton):
         self.setIconSize(QSize(23, 20))
         self.setAccessibleName("Volume")
         self.setStyleSheet(STATUS_BUTTON_STYLE)
-        self.popup = VolumePopup(self)
+        self.popup = None
         self.clicked.connect(self.toggle_popup)
 
     def refresh(self):
         self.display_state(system_volume())
 
     def display_state(self, state):
-        if self.popup.isVisible():
+        if self.popup is not None and self.popup.isVisible():
             self.popup.display(state)
         if state == self.state and self.toolTip():
             return
@@ -7025,10 +7132,18 @@ class VolumeButton(QToolButton):
     def set_level(self, level):
         self.display_state(system_volume(level))
 
-    def toggle_popup(self):
-        if self.popup.isVisible():
+    def close_popup(self):
+        if self.popup is not None:
             self.popup.close()
+
+    def toggle_popup(self):
+        if self.popup is not None and self.popup.isVisible():
+            self.close_popup()
             return
+        self.popup = VolumePopup(self)
+        bar = self.window()
+        if isinstance(bar, TopBar):
+            bar.apply_popup_surface(self.popup)
         anchor = self.mapToGlobal(QPoint(self.width() // 2, self.height()))
         screen = QGuiApplication.screenAt(anchor) or QGuiApplication.primaryScreen()
         area = screen.geometry()
@@ -7290,6 +7405,14 @@ class NotesTaskDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def read_notes():
+    try:
+        content = json.loads(NOTES_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
 class NotesPopup(BarPopup):
     """Bloco de notas rápido: pendências do dia e anotações livres, salvos sozinhos."""
     corner_radius = 14
@@ -7349,15 +7472,13 @@ class NotesPopup(BarPopup):
         layout.addWidget(self.notes_caption)
         layout.addWidget(self.notes, 2)
         self.save_timer = QTimer(self, singleShot=True, interval=500, timeout=self.save)
+        self.save_failed = False
         self.load()
         self.apply_surface("transparent")
 
     # ---- dados ------------------------------------------------------------
     def load(self):
-        try:
-            data = json.loads(NOTES_PATH.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
+        data = read_notes()
         with QSignalBlocker(self.notes):
             self.notes.setPlainText(str(data.get("notes", "")))
         for task in data.get("tasks", []):
@@ -7375,7 +7496,10 @@ class NotesPopup(BarPopup):
         try:
             NOTES_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         except OSError as error:
+            self.save_failed = True
             log(f"não foi possível salvar as notas: {error}")
+        else:
+            self.save_failed = False
 
     def schedule_save(self):
         self.save_timer.start()
@@ -7433,7 +7557,7 @@ class NotesPopup(BarPopup):
     def apply_surface(self, surface):
         super().apply_surface(surface)
         _, _, border, foreground, _, _ = POPUP_COLORS[surface]
-        light = surface == "white"
+        light = surface_uses_dark_ink(surface)
         control, _, _ = panel_control_colors(light)
         ink = QColor(foreground)
         caption = f"rgba({ink.red()}, {ink.green()}, {ink.blue()}, 140)"
@@ -7474,10 +7598,34 @@ class NotesPopup(BarPopup):
         self.show()
         self.new_task.setFocus()
 
+    def editor_position(self):
+        cursor = self.notes.textCursor()
+        return (self.new_task.text(), cursor.position(), cursor.anchor(),
+                self.notes.verticalScrollBar().value(), self.tasks.verticalScrollBar().value())
+
+    def restore_editor_position(self, position):
+        draft, cursor_pos, anchor, notes_scroll, tasks_scroll = position
+        self.new_task.setText(draft)
+        cursor = self.notes.textCursor()
+        end = self.notes.document().characterCount() - 1
+        cursor.setPosition(min(anchor, end))
+        cursor.setPosition(min(cursor_pos, end), cursor.MoveMode.KeepAnchor)
+        self.notes.setTextCursor(cursor)
+        self.notes.verticalScrollBar().setValue(notes_scroll)
+        self.tasks.verticalScrollBar().setValue(tasks_scroll)
+
     def hideEvent(self, event):
-        if self.save_timer.isActive():
+        if self.save_timer.isActive() or self.save_failed:
             self.save()
         super().hideEvent(event)
+        # Preserve undo/redo and unsaved changes for the entire session.
+        document = self.notes.document()
+        parent = self.parentWidget()
+        if (parent.notes is self and not self.save_failed
+                and not document.isUndoAvailable() and not document.isRedoAvailable()):
+            parent.notes_editor_position = self.editor_position()
+            parent.notes = None
+            self.deleteLater()
 
 
 class NotesButton(QToolButton):
@@ -7519,6 +7667,7 @@ class NotesButton(QToolButton):
 
 
 TOP_BAR_SURFACES = (
+    ("dock", "Igual ao Dock"),
     ("transparent", "Transparente"),
     ("black", "Preto"),
     ("white", "Branco"),
@@ -7559,7 +7708,8 @@ class TopBar(QWidget):
         self.appbar_timer = QTimer(self, singleShot=True, interval=60, timeout=self.reserve_work_area)
         self.fullscreen_timer = QTimer(self, interval=250, timeout=self.follow_fullscreen)
         selected = group.cfg.get("top_bar_style") if group is not None else None
-        self.surface = selected if selected in dict(TOP_BAR_SURFACES) else "transparent"
+        self.surface = selected if selected in dict(TOP_BAR_SURFACES) else "dock"
+        self.surface_signature = None
         self.surface_blur = None
 
         layout = QGridLayout(self)
@@ -7618,8 +7768,14 @@ class TopBar(QWidget):
         self.tray.clicked.connect(self.open_tray)
         self.desktop = DesktopButton()
         self.notes_button = NotesButton()
-        self.notes = NotesPopup(self)
-        self.notes_button.clicked.connect(lambda: self.notes.toggle(self.notes_button))
+        self.notes = None
+        self.notes_editor_position = None
+        notes_data = read_notes()
+        self.notes_button.set_pending(sum(
+            isinstance(task, dict) and bool(str(task.get("text", "")).strip()) and not task.get("done")
+            for task in notes_data.get("tasks", [])
+        ))
+        self.notes_button.clicked.connect(self.toggle_notes)
         right = QHBoxLayout()
         right.setSpacing(2)
         right.addStretch()
@@ -7635,11 +7791,6 @@ class TopBar(QWidget):
             icon.installEventFilter(self)
         self.background_tray = BackgroundTray(self)
         QApplication.instance().aboutToQuit.connect(self.reset_tray_session)
-        self.context_timer = QTimer(self, interval=8, timerType=Qt.PreciseTimer,
-                                    timeout=self.dismiss_native_menu)
-        self.context_owner = None
-        self.context_opened = False
-        self.context_deadline = 0.0
 
         self.wifi = QProcess(self)
         self.wifi.finished.connect(self.refresh_network)
@@ -7669,6 +7820,9 @@ class TopBar(QWidget):
         widget.setGraphicsEffect(shadow)
 
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.ContextMenu:
+            self.contextMenuEvent(event)
+            return True
         if watched is self.clock:
             if event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
                 self.calendar.toggle(self.clock)
@@ -7684,6 +7838,16 @@ class TopBar(QWidget):
                 watched.update()
         return super().eventFilter(watched, event)
 
+    def toggle_notes(self):
+        restore = self.notes is None and self.notes_editor_position is not None
+        if self.notes is None:
+            self.notes = NotesPopup(self)
+            self.apply_popup_surface(self.notes)
+        self.notes.toggle(self.notes_button)
+        if restore:
+            self.notes.restore_editor_position(self.notes_editor_position)
+            self.notes_editor_position = None
+
     def follow_screen(self, screen):
         changed_screen = self.screen is not None and self.screen is not screen
         if self.screen is not None:
@@ -7696,7 +7860,7 @@ class TopBar(QWidget):
         if screen is not None:
             if changed_screen:
                 self.reset_tray_session()
-                self.volume.popup.close()
+                self.volume.close_popup()
                 self.unregister_appbar()
             screen.geometryChanged.connect(self.on_screen_geometry_changed)
             screen.availableGeometryChanged.connect(self.reposition_tray)
@@ -7877,7 +8041,7 @@ class TopBar(QWidget):
             and user32.GetWindowRect(hwnd, ctypes.byref(rect)) and _covers(rect, info.rcMonitor, tol=2)
         )
         if fullscreen and self.isVisible():
-            self.volume.popup.close()
+            self.volume.close_popup()
             self.reset_tray_session()
             self.hide()
         elif not fullscreen:
@@ -7909,16 +8073,32 @@ class TopBar(QWidget):
             self.group.cfg["top_bar_style"] = mode
             self.group.save()
 
+    def dock_surface_theme(self):
+        if self.group is not None and self.group.leader is not None:
+            return self.group.leader.resolve_theme()
+        return "light" if windows_uses_light_theme() else "dark"
+
+    def effective_surface(self):
+        return f"dock-{self.dock_surface_theme()}" if self.surface == "dock" else self.surface
+
+    def wants_blur(self):
+        return self.surface == "glass" or (self.surface == "dock" and DOCK_BLUR_SUPPORTED
+                                          and bool(self.group and self.group.cfg.get("blur")))
+
+    def apply_popup_surface(self, popup):
+        popup.linked_blur = self.wants_blur()
+        popup.apply_surface(self.effective_surface())
+
     def refresh_surface_colors(self):
-        light = self.surface == "white"
+        mode = self.effective_surface()
+        self.surface_signature = mode, self.wants_blur()
+        light = surface_uses_dark_ink(mode)
         ink = QColor("#252a32" if light else "#ffffff")
         self.setStyleSheet(f"QLabel, QToolButton {{ color: {ink.name()}; font-size: 10pt; }}")
-        self.volume.popup.apply_surface(self.surface)
-        if self.network_symbol.popup is not None:
-            self.network_symbol.popup.apply_surface(self.surface)
-        self.background_tray.apply_surface(self.surface)
-        self.calendar.apply_surface(self.surface)
-        self.notes.apply_surface(self.surface)
+        for popup in (self.volume.popup, self.network_symbol.popup, self.background_tray,
+                      self.calendar, self.notes):
+            if popup is not None:
+                self.apply_popup_surface(popup)
         for widget in self.status_icons:
             widget.setProperty("statusInk", ink)
             widget.update()
@@ -7944,7 +8124,7 @@ class TopBar(QWidget):
         self.tray.setIcon(status_icon_with_shadow(chevron))
 
     def sync_surface(self):
-        if self.surface == "glass" and self.isVisible():
+        if self.wants_blur() and self.isVisible():
             if self.surface_blur is None:
                 self.surface_blur = BlurBehind(radius=0)
             hwnd = int(self.winId())
@@ -7983,49 +8163,23 @@ class TopBar(QWidget):
             painter.fillRect(event.rect(), Qt.black)
         elif self.surface == "white":
             painter.fillRect(event.rect(), Qt.white)
-        elif self.surface == "glass":
-            palette = THEMES["dark"]
-            blurred = self.surface_blur is not None and self.surface_blur.blur_on
-            painter.fillRect(event.rect(), palette["panel_blur" if blurred else "panel"])
+        elif self.surface in ("glass", "dock"):
+            theme = "light" if self.surface_signature and self.surface_signature[0] == "dock-light" else "dark"
+            blurred = bool(self.surface_blur and self.surface_blur.isVisible() and self.surface_blur.blur_on)
+            painter.fillRect(event.rect(), Qt.transparent)
             painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            highlight = QLinearGradient(0, 0, 0, self.height())
-            highlight.setColorAt(0, palette["grad_top"])
-            highlight.setColorAt(1, palette["grad_bottom"])
-            painter.fillRect(event.rect(), highlight)
-            painter.fillRect(0, self.height() - 1, self.width(), 1, palette["border"])
+            paint_dock_surface(painter, QRectF(self.rect()), THEMES[theme], blurred=blurred, radius=0)
         else:
             # A camada quase invisível mantém as áreas vazias clicáveis.
             painter.fillRect(event.rect(), QColor(0, 0, 0, 1))
 
     def contextMenuEvent(self, event):
         event.accept()
-        self.context_point = event.globalPos()
-        if WINDOWS_11_OR_LATER:
-            self.show_taskbar_actions()
-            return
-        taskbar = explorer_taskbar()
-        if not taskbar:
-            self.show_taskbar_actions()
-            return
-        rect = wintypes.RECT()
-        if not user32.GetWindowRect(int(self.winId()), ctypes.byref(rect)):
-            self.show_taskbar_actions()
-            return
-        scale = self.devicePixelRatio()
-        x = rect.left + round(event.pos().x() * scale)
-        y = rect.top + round(event.pos().y() * scale)
-        coords = (x & 0xFFFF) | ((y & 0xFFFF) << 16)
-        if user32.PostMessageW(taskbar, 0x007B, taskbar, coords):  # WM_CONTEXTMENU
-            self.context_owner = taskbar
-            self.context_opened = False
-            self.context_deadline = time.monotonic() + 1
-            self.context_timer.start()
-        else:
-            self.show_taskbar_actions()
+        self.show_taskbar_actions(event.globalPos())
 
-    def show_taskbar_actions(self):
+    def show_taskbar_actions(self, point):
         menu = QMenu(self)
-        menu.setStyleSheet(MENU_STYLE_LIGHT if self.surface == "white" else MENU_STYLE)
+        menu.setStyleSheet(MENU_STYLE_LIGHT if surface_uses_dark_ink(self.effective_surface()) else MENU_STYLE)
         menu.addAction("Gerenciador de Tarefas", lambda: self.open_taskbar_action("taskmgr.exe"))
         menu.addAction("Configurações da barra de tarefas",
                        lambda: self.open_taskbar_action("ms-settings:taskbar"))
@@ -8033,7 +8187,7 @@ class TopBar(QWidget):
             menu.addSeparator()
             menu.addAction("Configurações do Pingo Dock…", lambda: self.group.show_settings("appearance"))
         try:
-            menu.exec(self.context_point)
+            menu.exec(point)
         finally:
             menu.deleteLater()
 
@@ -8044,37 +8198,11 @@ class TopBar(QWidget):
         except OSError as error:
             log(f"não foi possível abrir {target}: {error}")
 
-    def dismiss_native_menu(self):
-        owner_thread = user32.GetWindowThreadProcessId(self.context_owner, None)
-        point = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(point))
-        menu = None
-        visible = False
-        while menu := user32.FindWindowExW(None, menu, "#32768", None):
-            if (not user32.IsWindowVisible(menu)
-                    or user32.GetWindowThreadProcessId(menu, None) != owner_thread):
-                continue
-            visible = True
-            rect = wintypes.RECT()
-            if (user32.GetWindowRect(menu, ctypes.byref(rect))
-                    and rect.left <= point.x < rect.right and rect.top <= point.y < rect.bottom):
-                self.context_opened = True
-                return
-
-        if not visible:
-            if self.context_opened:
-                self.context_timer.stop()
-            elif time.monotonic() >= self.context_deadline:
-                self.context_timer.stop()
-                self.show_taskbar_actions()
-            return
-
-        self.context_opened = True
-        if any(user32.GetAsyncKeyState(button) & 0x8000 for button in (1, 2, 4)):
-            user32.PostMessageW(self.context_owner, 0x001F, 0, 0)  # WM_CANCELMODE
-            self.context_timer.stop()
-
     def refresh_clock(self):
+        if self.surface_signature != (self.effective_surface(), self.wants_blur()):
+            self.refresh_surface_colors()
+            self.sync_surface()
+            self.update()
         if self.surface_blur is not None and self.surface_blur.isVisible():
             self.surface_blur.stay_below(int(self.winId()))
         now = QDateTime.currentDateTime()
@@ -8083,7 +8211,8 @@ class TopBar(QWidget):
     def display_peripheral_batteries(self):
         for index, indicator in enumerate(self.peripherals):
             if index < len(self.peripheral_readings):
-                indicator.display(*self.peripheral_readings[index], light=self.surface == "white")
+                indicator.display(*self.peripheral_readings[index],
+                                  light=surface_uses_dark_ink(self.surface_signature[0]))
             else:
                 indicator.hide()
         levels = [f"{name} · {percent}%" for name, _, percent in self.peripheral_readings]
@@ -8176,7 +8305,7 @@ class TopBar(QWidget):
         if self.background_tray.isVisible():
             self.background_tray.close()
         else:
-            self.volume.popup.close()
+            self.volume.close_popup()
             self.background_tray.open(self.tray)
 
     def reset_tray_session(self):

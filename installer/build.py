@@ -84,6 +84,7 @@ def main() -> None:
     run(py, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed",
         "--name", "PingoDock", "--icon", ICON,
         "--add-data", f"{FONTS}:assets/fonts/poppins",
+        "--add-data", f"{ROOT / 'assets' / 'wallpapers'}:assets/wallpapers",
         "--distpath", BUILD / "dist", "--workpath", BUILD / "work", "--specpath", BUILD,
         "--exclude-module", "tkinter", "--exclude-module", "unittest",
         "--exclude-module", "pydoc", "--exclude-module", "xmlrpc",

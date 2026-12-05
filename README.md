@@ -20,6 +20,13 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.12
+
+- **Papéis de parede em 4K e 5K.** A galeria inclui nove imagens e permite ajustar zoom, posição e cor de fundo com prévia.
+- **Barra superior igual ao Dock.** O novo estilo acompanha o tema e o desfoque do Dock. Os estilos independentes continuam disponíveis.
+- **Configurações e menu.** O seletor de estilos cabe na janela sem rolagem horizontal. O clique direito na barra abre as ações do sistema e do Pingo.
+- **Menos memória depois do uso.** A galeria usa miniaturas leves. O Iniciar descarta a lista visual ao fechar, e Volume e Notas liberam os painéis quando possível, preservando o trabalho do usuário.
+
 ## Novidades da versão 1.4.11
 
 - **Papel de parede.** Em Configurações → Papel de parede, escolha um dos três fundos 4K do Pingo ou importe uma imagem.
@@ -156,7 +163,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.11.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.12.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
