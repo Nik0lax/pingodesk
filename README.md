@@ -20,6 +20,25 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.13
+
+- **Central de Controle.** O ícone de ajustes na barra superior reúne Wi-Fi, Bluetooth, Não incomodar, Luz noturna, brilho, volume, teclado e plano de energia num só painel. A **Luz noturna** liga e desliga com um clique, sem abrir as Configurações do Windows.
+- **Menu Bluetooth.** Veja os aparelhos pareados, conecte, desconecte e ligue ou desligue o Bluetooth sem sair do Pingo.
+- **Menu da área de trabalho.** O clique direito no desktop abre o menu do Pingo, com Nova pasta, Novo, Organizar e exibir (tamanho dos ícones, alinhar à grade, mostrar ícones), Atualizar, Colar, Abrir no Terminal e no VS Code, e o papel de parede. **Mais opções** abre o menu do Windows, e **Shift + clique direito** vai direto para ele.
+- **Animação das janelas.** Ao abrir, minimizar, restaurar ou fechar pelo Dock, a janela sai do ícone e volta para ele com o efeito gênio. Desative em **Configurações → Dock → Animação das janelas**.
+- **Painéis no mesmo vidro.** Calendário, notas, bandeja e Iniciar usam o visual da Central de Controle e acompanham o estilo da barra desde a abertura.
+- **Correções.** O menu da área de trabalho mostra a marca só nas opções ativas e não pisca mais ao abrir, trocar de submenu ou fechar. **Atualizar** não recria mais o Dock. O calendário não troca de fundo depois de aberto.
+
+<p align="center">
+  <img src="docs/print-central-de-controle-1413.png" width="300" alt="Central de Controle com Wi-Fi, Bluetooth, Luz noturna, brilho, volume, teclado e energia">
+  <img src="docs/print-menu-area-de-trabalho-1413.png" width="430" alt="Menu do clique direito na área de trabalho com o submenu Organizar e exibir">
+</p>
+
+<p align="center">
+  <img src="docs/print-animacao-janelas-1413.png" width="430" alt="Janela de Configurações sendo minimizada para o Dock com o efeito gênio">
+  <img src="docs/print-calendario-1413.png" width="260" alt="Calendário da barra superior no vidro da Central de Controle">
+</p>
+
 ## Novidades da versão 1.4.12
 
 - **Papéis de parede em 4K e 5K.** A galeria inclui nove imagens e permite ajustar zoom, posição e cor de fundo com prévia.
@@ -163,7 +182,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.12.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.13.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
@@ -189,6 +208,9 @@ Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
 | Ajustar o visual | Em **Configurações do Dock**, use **Aparência**, **Tamanho dos ícones** ou **Aparência da barra superior**. |
 | Rever o guia | Abra **Ajuda e atualizações → Como usar o Pingo Dock** no menu do Dock. |
 | Buscar e abrir um app pelo teclado | Pressione **Windows**, digite, escolha com **↑/↓** e abra com **Enter**. **Esc** fecha o menu. |
+| Abrir a Central de Controle | Clique no ícone de ajustes na barra superior. Os blocos de Wi-Fi e Bluetooth abrem os menus de cada um. |
+| Usar o menu da área de trabalho | Clique com o botão direito num espaço vazio do desktop. Para o menu do Windows, use **Mais opções** ou **Shift + clique direito**. |
+| Desativar a animação das janelas | Abra **Configurações do Dock → Dock** e desligue **Animação das janelas**. |
 
 <p align="center">
   <img src="docs/print-boas-vindas-14.png" width="490" alt="Primeiro passo do guia de boas-vindas do Pingo Dock">

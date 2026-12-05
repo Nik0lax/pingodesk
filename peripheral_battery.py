@@ -1,5 +1,6 @@
 import ctypes as C
 import re
+import time
 import uuid
 from ctypes import wintypes as W
 
@@ -65,8 +66,24 @@ def peripheral_kind(name, device_class):
     return "device"
 
 
-def connected_batteries():
-    connected, levels = {}, {}
+_bt_cache = None
+_bt_cache_time = 0.0
+_BT_CACHE_TTL = 7.0
+
+
+def bluetooth_peripherals():
+    global _bt_cache, _bt_cache_time
+    now = time.monotonic()
+    if _bt_cache is not None and now - _bt_cache_time < _BT_CACHE_TTL:
+        return _bt_cache
+    result = _enumerate_bluetooth()
+    _bt_cache = result
+    _bt_cache_time = now
+    return result
+
+
+def _enumerate_bluetooth():
+    peripherals, levels = {}, {}
     for enumerator in ("BTHENUM", "BTHLE"):
         devices = setup.SetupDiGetClassDevsW(None, enumerator, None, 0x06)  # PRESENT | ALLCLASSES
         if not devices or devices == C.c_void_p(-1).value:
@@ -86,15 +103,20 @@ def connected_batteries():
                 if battery := property_data(devices, info, BATTERY):
                     if battery[0] <= 100:
                         levels.setdefault(identity, battery[0])
-                if root and property_data(devices, info, CONNECTED).startswith(b"\xff"):
+                if root:
                     name = string_value(property_data(devices, info, NAME))
                     device_class = int.from_bytes(property_data(devices, info, DEVICE_CLASS), "little")
-                    category = peripheral_kind(name, device_class)
-                    if name and category:
-                        connected.setdefault(identity, (name, category))
+                    connected = property_data(devices, info, CONNECTED).startswith(b"\xff")
+                    if name and (identity not in peripherals or connected):
+                        peripherals[identity] = (name, peripheral_kind(name, device_class), connected)
         finally:
             setup.SetupDiDestroyDeviceInfoList(devices)
+    return peripherals, levels
+
+
+def connected_batteries():
+    peripherals, levels = bluetooth_peripherals()
     priority = {"headphones": 0, "mouse": 1, "keyboard": 2, "gamepad": 3, "device": 4}
-    found = [(name, category, levels[address]) for address, (name, category) in connected.items()
-             if address in levels]
+    found = [(name, category, levels[address]) for address, (name, category, connected) in peripherals.items()
+             if connected and category and address in levels]
     return sorted(found, key=lambda item: (priority[item[1]], item[0].casefold()))

@@ -1,6 +1,10 @@
 """Captura o Pingo Dock em execução, com um perfil temporário para documentação.
 
-Uso: .venv\\Scripts\\python.exe docs\\gerar_prints.py
+Uso: .venv\\Scripts\\python.exe docs\\gerar_prints.py [--novidades]
+
+--novidades captura só os recursos da versão atual (Central de Controle, menu da
+área de trabalho, calendário e animação das janelas), sem refazer os outros prints.
+Wi-Fi e Bluetooth usam nomes fictícios para não expor as redes e aparelhos do PC.
 """
 
 import os
@@ -15,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 os.environ["PINGODOCK_DEV"] = "1"
 
 import dock
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QEasingCurve, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap, QRadialGradient
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -133,6 +137,101 @@ def capture_previews(group, screen, temp):
                 process.wait(timeout=5)
 
 
+def fake_connections(bar):
+    bar.connected_wifi_names = {"Pingo Wi-Fi"}
+    bar.network_connected = True
+    bar.bluetooth_snapshot = {"available": True, "enabled": True, "devices": [
+        {"name": "Fone Pingo", "connected": True, "kind": "audio", "battery": 80}]}
+
+
+def capture_control_center(bar, screen):
+    fake_connections(bar)
+    bar.toggle_control_center()
+    center = bar.control_center
+    wait_for(center.isVisible)
+    QTest.qWait(450)
+    fake_connections(bar)
+    center.update_wifi_tile()
+    center.update_bluetooth_tile()
+    QTest.qWait(100)
+    panel = center.geometry()
+    panel.setTop(bar.y())
+    panel.setRight(bar.geometry().right())
+    capture(screen, panel.adjusted(-14, 0, 0, 14), "print-central-de-controle-1413.png")
+    center.close()
+    wait_for(lambda: not center.isVisible())
+
+
+def capture_calendar(bar, screen):
+    bar.calendar.toggle(bar.clock)
+    wait_for(bar.calendar.isVisible)
+    QTest.qWait(450)
+    panel = bar.calendar.geometry()
+    panel.setTop(bar.y())
+    capture(screen, panel.adjusted(-14, 0, 14, 14), "print-calendario-1413.png")
+    bar.calendar.close()
+    wait_for(lambda: not bar.calendar.isVisible())
+
+
+def capture_desktop_menu(group, screen):
+    import desktop_menu
+    controller = dock.DesktopMenuController.__new__(dock.DesktopMenuController)
+    dock.QObject.__init__(controller)
+    controller.group, controller.menu, controller.closed = group, None, False
+    area = screen.availableGeometry()
+    area.setTop(group.top_bar.geometry().bottom() + 1)
+    menu = controller.build(group.leader, desktop_menu.desktop_folder(), (0, 0, 0, 0))
+    menu.popup_at(QPoint(area.left() + area.width() // 3, area.top() + 150), area)
+    QTest.qWait(350)
+    arrange = next(action for action in menu.actions() if action.text() == "Organizar e exibir")
+    QTest.mouseMove(menu, menu.actionGeometry(arrange).center())
+    submenu = arrange.menu()
+    QTest.qWait(400)
+    if not submenu.isVisible():
+        menu.setActiveAction(arrange)
+        submenu.popup(menu.mapToGlobal(menu.actionGeometry(arrange).topRight() + QPoint(-4, -8)))
+    wait_for(submenu.isVisible)
+    QTest.qWait(350)
+    region = menu.geometry().united(submenu.geometry())
+    capture(screen, region.adjusted(-6, -6, 6, 6), "print-menu-area-de-trabalho-1413.png")
+    menu.skip_dismissal = True
+    menu.close()
+    QTest.qWait(200)
+
+
+def capture_genie(group, screen):
+    import window_genie
+    leader = group.leader
+    items = [entry for entry in group.items if isinstance(entry, dock.DockItem)]
+    item = items[len(items) // 2]
+    dock.APP_TITLE = "Pingo Dock"  # o perfil temporário roda como Dev; o print mostra o nome final
+    settings = dock.SettingsWindow(group)
+    settings.resize(760, 520)
+    image = settings.grab().toImage()
+    settings.deleteLater()
+    area = screen.availableGeometry()
+    window = QRectF(area.center().x() - 380, area.top() + 90, 760, 520)
+    icon = leader.icon_anchor(item)
+    overlay = window_genie.GenieOverlay(QRectF(area), screen)
+    overlay.set_window(image, window, lambda: icon)
+    overlay.safety.stop()
+    overlay.mode = "genie"
+    overlay.present()
+    overlay._frame(0.55)
+    QTest.qWait(250)
+    region = window.toAlignedRect().united(icon.toAlignedRect())
+    region = region.adjusted(-30, -20, 30, 18).intersected(screen.geometry())
+    capture(screen, region, "print-animacao-janelas-1413.png")
+    overlay.close()
+
+
+def capture_news(group, bar, screen):
+    capture_control_center(bar, screen)
+    capture_calendar(bar, screen)
+    capture_desktop_menu(group, screen)
+    capture_genie(group, screen)
+
+
 def main():
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
@@ -153,6 +252,10 @@ def main():
         bar = group.top_bar = dock.TopBar(group)
         bar.show()
         try:
+            if "--novidades" in sys.argv:
+                QTest.qWait(600)
+                capture_news(group, bar, screen)
+                return
             group.show_welcome()
             group.welcome.setWindowFlag(Qt.WindowStaysOnTopHint, True)
             group.welcome.show()
