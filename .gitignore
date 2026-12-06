@@ -11,3 +11,5 @@ selftest.log
 
 # Amostras do medidor de RAM (variam por máquina)
 docs/ram-*.csv
+crash.log
+dock.log.1

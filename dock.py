@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 import winreg
@@ -42,6 +43,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 import desktop_menu
+import settings_backup
 import window_genie
 from bluetooth_control import bluetooth_command
 from peripheral_battery import bluetooth_peripherals, connected_batteries, peripheral_kind
@@ -60,7 +62,7 @@ from shiboken6 import isValid
 
 from PySide6.QtCore import (
     QDate, QDateTime, QEasingCurve, QEvent, QFileInfo, QLocale, QParallelAnimationGroup,
-    QObject, QPoint, QPointF, QPersistentModelIndex, QProcess, QPropertyAnimation, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, QVariantAnimation, Signal,
+    QObject, QPoint, QPointF, QPersistentModelIndex, QProcess, QPropertyAnimation, QRect, QRectF, QSignalBlocker, QSize, Qt, QTime, QTimer, QVariantAnimation, Signal,
 )
 from PySide6.QtNetwork import QNetworkInterface
 from PySide6.QtGui import (
@@ -107,6 +109,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QAbstractSpinBox,
+    QTimeEdit,
     QStyle,
     QStyleOptionMenuItem,
     QStyleOptionViewItem,
@@ -122,7 +126,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
-APP_VERSION = "1.4.13"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.4.14"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -185,8 +189,12 @@ KNOWN_ALIASES = {
     "wt.exe": {"windowsterminal.exe"},
 }
 # Processos que nunca devem ser "aprendidos" como sendo de um app.
+# Navegadores entram aqui porque muitos apps abrem uma aba para login ou links:
+# aprender o navegador faria o item do app acender junto com qualquer janela dele.
 NEVER_LEARN = {"explorer.exe", "applicationframehost.exe", "python.exe", "pythonw.exe",
-               "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe"}
+               "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
+               "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe",
+               "opera_gx.exe", "vivaldi.exe", "iexplore.exe", "arc.exe"}
 
 ICON_SIZES = {"Pequeno": 44, "Médio": 56, "Grande": 72}
 
@@ -311,7 +319,17 @@ class StartKeyHook:
         if dock is not None:
             dock.toggle_start_launcher()
 
-    def handle_key(self, code, message, data):
+    def handle_key(self, code: int, message: int, data: int) -> int:
+        """Um erro aqui não pode prender o teclado: registra e repassa a tecla."""
+        try:
+            result = self.process_key(code, message, data)
+        except Exception:
+            log_failure("atalho da tecla Windows")
+            self.pressed.clear()
+            result = None
+        return result if result is not None else user32.CallNextHookEx(self.hook, code, message, data)
+
+    def process_key(self, code: int, message: int, data: int) -> int | None:
         if code >= 0:
             event = KeyboardHookEvent.from_address(data)
             if event.extra_info != START_KEY_TAG:
@@ -337,7 +355,7 @@ class StartKeyHook:
                             return 1
                 elif self.pressed and not released:
                     self.used_in_shortcut = True
-        return user32.CallNextHookEx(self.hook, code, message, data)
+        return None
 _proto(user32.RegisterHotKey, wintypes.BOOL, HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
 _proto(user32.UnregisterHotKey, wintypes.BOOL, HWND, ctypes.c_int)
 _proto(user32.SetWindowRgn, ctypes.c_int, HWND, wintypes.HRGN, wintypes.BOOL)
@@ -713,14 +731,107 @@ def describe_window(hwnd) -> str:
 def log(message: str) -> None:
     try:
         if LOG_PATH.exists() and LOG_PATH.stat().st_size > 256_000:
-            LOG_PATH.unlink()
+            # Rotação: o log anterior fica em dock.log.1 para investigar falhas.
+            os.replace(LOG_PATH, LOG_PATH.with_name(LOG_PATH.name + ".1"))
         with LOG_PATH.open("a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {message}\n")
     except OSError:
         pass
 
 
+_reported_failures: dict[str, float] = {}
+
+
+def log_failure(where: str, error: BaseException | None = None) -> None:
+    """Registra uma exceção com o traceback, no máximo uma vez por minuto para o
+    mesmo ponto, para um erro repetido (timer, hook) não encher o log."""
+    error = error if error is not None else sys.exc_info()[1]
+    key = f"{where}:{type(error).__name__}"
+    now = time.monotonic()
+    if now - _reported_failures.get(key, -60.0) < 60.0:
+        return
+    _reported_failures[key] = now
+    details = "".join(traceback.format_exception(error)) if error is not None else ""
+    log(f"falha em {where}: {error!r}\n{details.rstrip()}")
+
+
+_crash_file = None
+
+
+def install_crash_logging() -> None:
+    """Exceções não tratadas (slots do Qt, threads, destrutores) vão para o log em
+    vez de sumirem com o pythonw; falhas nativas ficam em crash.log."""
+    global _crash_file
+
+    def on_exception(kind: type[BaseException], error: BaseException, trace) -> None:
+        if issubclass(kind, KeyboardInterrupt):
+            sys.__excepthook__(kind, error, trace)
+            return
+        log_failure("exceção não tratada", error.with_traceback(trace))
+
+    def on_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_value is not None:
+            log_failure(f"thread {args.thread.name if args.thread else '?'}", args.exc_value)
+
+    def on_unraisable(args) -> None:
+        if args.exc_value is not None:
+            log_failure(f"exceção ignorada ({args.err_msg or 'destrutor'})", args.exc_value)
+
+    sys.excepthook = on_exception
+    threading.excepthook = on_thread_exception
+    sys.unraisablehook = on_unraisable
+    desktop_menu.report_failure = log_failure
+    try:
+        import faulthandler
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _crash_file = (DATA_DIR / "crash.log").open("a", encoding="utf-8")
+        if not faulthandler.is_enabled():
+            faulthandler.enable(_crash_file)
+    except (OSError, RuntimeError) as error:
+        log(f"não foi possível ativar o registro de falhas nativas: {error}")
+
+
 _instance_mutex = None
+
+
+def wait_for_previous_instance() -> None:
+    """Reinício pelo próprio dock (--after PID): espera a cópia anterior sair,
+    para as duas nunca disputarem a barra, os hooks e a bandeja."""
+    if "--after" not in sys.argv:
+        return
+    try:
+        pid = int(sys.argv[sys.argv.index("--after") + 1])
+    except (IndexError, ValueError):
+        return
+    _proto(kernel32.WaitForSingleObject, wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+    process = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if process:
+        kernel32.WaitForSingleObject(process, 15000)
+        kernel32.CloseHandle(process)
+
+
+def restart_app() -> None:
+    """Recarrega o dock inteiro (Dock, Barra Superior, hooks) com a configuração
+    gravada, sem reiniciar o Windows. Em desenvolvimento, o dev.py reabre."""
+    global _instance_mutex
+    app = QApplication.instance()
+    if DEV_MODE:
+        app.exit(75)
+        return
+    if FROZEN:
+        program, arguments = sys.executable, []
+    else:
+        base = getattr(sys, "_base_executable", None) or sys.executable
+        program, arguments = str(Path(base).with_name("pythonw.exe")), [str(Path(__file__).resolve())]
+    arguments += [flag for flag in sys.argv[1:] if flag.startswith("--") and flag != "--after"
+                  and not flag.isdigit()]
+    if not QProcess.startDetached(program, arguments + ["--after", str(os.getpid())]):
+        log("não foi possível reabrir o Pingo Dock após recarregar a configuração")
+        return
+    if _instance_mutex:
+        kernel32.CloseHandle(_instance_mutex)
+        _instance_mutex = None
+    app.quit()
 
 
 def already_running() -> bool:
@@ -754,6 +865,17 @@ def startup_enabled() -> bool:
             return True
     except OSError:
         return False
+
+
+def startup_state() -> str:
+    """"on", "off" ou "stale" (a entrada aponta para outro caminho, ex.: o
+    programa foi movido ou é de outra instalação)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, APP_NAME)
+    except OSError:
+        return "off"
+    return "on" if str(value).strip().casefold() == startup_command().casefold() else "stale"
 
 
 def set_startup(enabled: bool) -> None:
@@ -849,7 +971,19 @@ def load_config() -> dict:
     return cfg
 
 
+# Depois de importar ou restaurar, o dock é recarregado: até sair, nada pode
+# regravar os dados antigos por cima dos novos.
+DATA_WRITES_LOCKED = False
+
+
+def lock_data_writes() -> None:
+    global DATA_WRITES_LOCKED
+    DATA_WRITES_LOCKED = True
+
+
 def save_config(cfg: dict) -> None:
+    if DATA_WRITES_LOCKED:
+        return
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -1380,7 +1514,7 @@ class DockItem:
         # nunca ganham bolinha nem aprendem processo (senão virariam o Chrome).
         self.is_web = is_web_link(path)
         # Nomes de processo que contam como "este app está aberto".
-        self.learned = set() if self.is_web else {m.lower() for m in (match or [])}
+        self.learned = set() if self.is_web else {m.lower() for m in (match or [])} - NEVER_LEARN
         self.match_names = ({exe} if exe else set()) | KNOWN_ALIASES.get(exe, set()) | self.learned
         self.is_folder = points_to_folder(path, target)
         self.pixmap, self.icon_missing = load_icon(path, target, provider, icon_px,
@@ -1762,6 +1896,7 @@ class DockGroup:
         self.provider = QFileIconProvider()
         self.icon_px = self.needed_icon_px()
         self.items = [make_item(a, self.provider, self.icon_px) for a in self.cfg["apps"]]
+        self.forget_foreign_learning()
         if not self.cfg.get("trash_added"):
             # Primeira vez com a Lixeira: entra no fim, depois de um separador.
             if not any(it.is_trash for it in self.items):
@@ -1913,6 +2048,24 @@ class DockGroup:
         docks, self.docks = self.docks, []
         for dock in docks:
             dock.shutdown()
+
+    def forget_foreign_learning(self) -> None:
+        """Versões antigas podiam aprender o processo de outro item fixado (ex.: o
+        ChatGPT abrindo o Brave para login). Esse processo nunca é do app que aprendeu."""
+        apps = [item for item in self.items if isinstance(item, DockItem)]
+        changed = False
+        for item in apps:
+            own = item.match_names - item.learned
+            foreign = {name for name in item.learned
+                       if name not in own and any(other is not item and name in other.match_names - other.learned
+                              for other in apps)}
+            if foreign:
+                item.learned -= foreign
+                item.match_names -= foreign
+                changed = True
+                log(f"{item.name}: deixou de reconhecer {', '.join(sorted(foreign))} (processo de outro item)")
+        if changed:
+            self.save()
 
     def rebuild(self) -> None:
         """Monitor ligado/desligado, tela principal trocada ou opção mudada: recria
@@ -2598,18 +2751,115 @@ class StartAppTree(QTreeWidget):
 
 
 class StartAccountButton(QToolButton):
-    def paintEvent(self, event):
-        super().paintEvent(event)
+    """Conta no rodapé do Iniciar: avatar redondo, nome e seta, sem fundo em
+    repouso; o realce aparece só com o mouse ou o foco do teclado."""
+
+    avatar_size = 24
+    padding_x = 8
+    gap = 8
+    chevron_gap = 5
+    chevron_width = 5
+    max_width = 210
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.full_name = ""
+        self.avatar = QPixmap()
+        self.ink = QColor("#ffffff")
+        self.highlight = QColor(255, 255, 255, 20)
+        self.progress = 0.0
+        self.motion = QVariantAnimation(self)
+        self.motion.setDuration(150)
+        self.motion.setEasingCurve(QEasingCurve.OutCubic)
+        self.motion.valueChanged.connect(self.set_progress)
+        self.setAttribute(Qt.WA_Hover)
+
+    def name_font(self) -> QFont:
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        font.setWeight(QFont.Medium)
+        return font
+
+    def chrome_width(self) -> int:
+        return 2 * self.padding_x + self.avatar_size + self.gap + self.chevron_gap + self.chevron_width + 2
+
+    def set_profile(self, name: str, avatar: QPixmap) -> None:
+        self.full_name = name
+        self.avatar = avatar
+        natural = QFontMetrics(self.name_font()).horizontalAdvance(name)
+        self.setFixedSize(min(self.max_width, self.chrome_width() + natural), 34)
+        self.update()
+
+    def set_colors(self, ink: QColor, highlight: QColor) -> None:
+        self.ink, self.highlight = QColor(ink), QColor(highlight)
+        self.update()
+
+    def set_progress(self, value: float) -> None:
+        self.progress = value
+        self.update()
+
+    def animate_hover(self, target: float) -> None:
+        self.motion.stop()
+        if not popup_animations_enabled():
+            self.set_progress(target)
+            return
+        self.motion.setStartValue(self.progress)
+        self.motion.setEndValue(target)
+        self.motion.start()
+
+    def event(self, event: QEvent) -> bool:
+        kind = event.type()
+        if kind in (QEvent.HoverEnter, QEvent.FocusIn):
+            self.animate_hover(1.0)
+        elif kind in (QEvent.HoverLeave, QEvent.FocusOut) and not (self.underMouse() or self.hasFocus()):
+            self.animate_hover(0.0)
+        return super().event(event)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        ink = self.palette().color(QPalette.ButtonText)
-        ink.setAlpha(155)
-        painter.setPen(QPen(ink, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        x, y = self.width() - 15, self.height() / 2
-        arrow = QPainterPath(QPointF(x - 1.5, y - 3))
-        arrow.lineTo(x + 1.5, y)
-        arrow.lineTo(x - 1.5, y + 3)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if self.progress > 0.01 or self.isDown():
+            fill = QColor(self.highlight)
+            fill.setAlphaF(fill.alphaF() * (1.4 if self.isDown() else self.progress))
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(rect, 10, 10)
+        if self.hasFocus() and self.focusReason_keyboard():
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(10, 132, 255, 160), 1.2))
+            painter.drawRoundedRect(rect, 10, 10)
+        size = self.avatar_size
+        circle = QRectF(self.padding_x, (self.height() - size) / 2, size, size)
+        if not self.avatar.isNull():
+            painter.drawPixmap(circle, self.avatar, QRectF(self.avatar.rect()))
+        ring = QColor(self.ink)
+        ring.setAlpha(41)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(ring, 1))
+        painter.drawEllipse(circle.adjusted(0.5, 0.5, -0.5, -0.5))
+        font = self.name_font()
+        painter.setFont(font)
+        name_ink = QColor(self.ink)
+        name_ink.setAlpha(235)
+        painter.setPen(name_ink)
+        left = circle.right() + self.gap
+        available = self.width() - left - self.padding_x - self.chevron_gap - self.chevron_width - 2
+        name = painter.fontMetrics().elidedText(self.full_name, Qt.ElideRight, max(0, int(available)))
+        painter.drawText(QRectF(left, 0, available, self.height()), Qt.AlignLeft | Qt.AlignVCenter, name)
+        chevron = QColor(self.ink)
+        chevron.setAlpha(115 + round(60 * self.progress))
+        painter.setPen(QPen(chevron, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x = left + painter.fontMetrics().horizontalAdvance(name) + self.chevron_gap + 2 * self.progress
+        y = self.height() / 2
+        arrow = QPainterPath(QPointF(x, y - 3.5))
+        arrow.lineTo(x + 3.5, y)
+        arrow.lineTo(x, y + 3.5)
         painter.drawPath(arrow)
+
+    def focusReason_keyboard(self) -> bool:
+        return not self.underMouse()
 
 
 class DockMenuStyle(QProxyStyle):
@@ -4034,7 +4284,10 @@ class Dock(QWidget):
             return False
         name = found[1]
         item.learn_t0 = None
-        if name in NEVER_LEARN:
+        if name in NEVER_LEARN or any(
+                other is not item and name in other.match_names
+                for other in self.items if isinstance(other, DockItem)):
+            # Processo de outro item fixado (ou navegador): a janela é dele, não deste app.
             return False
         item.learn(name)
         item.running = True
@@ -4716,9 +4969,11 @@ class SegmentedControl(QWidget):
         fraction = self.pill_position - index
         pill = QRectF(start.topLeft() + (end.topLeft() - start.topLeft()) * fraction,
                       start.size() + (end.size() - start.size()) * fraction)
-        painter.setBrush(QColor("#ffffff") if self.light else QColor(255, 255, 255, 36))
-        painter.setPen(QPen(QColor(0, 0, 0, 25), 0.8) if self.light else Qt.NoPen)
-        painter.drawRoundedRect(pill, 7, 7)
+        if any(value == self.current for _label, value in self.options):
+            # Sem destaque quando o valor atual não é nenhuma opção (ex.: perfil personalizado).
+            painter.setBrush(QColor("#ffffff") if self.light else QColor(255, 255, 255, 36))
+            painter.setPen(QPen(QColor(0, 0, 0, 25), 0.8) if self.light else Qt.NoPen)
+            painter.drawRoundedRect(pill, 7, 7)
         for index, (rect, (label, value)) in enumerate(zip(rects, self.options)):
             if self.hover == index and value != self.current:
                 painter.setPen(Qt.NoPen)
@@ -5078,6 +5333,18 @@ class SettingsWindow(QWidget):
         self.setMinimumSize(650, 460)
         self.frost = None
         self.page_transition = None
+        self.preset_undo: tuple[str, dict[str, object]] | None = None
+        self.toast = QLabel(self)
+        self.toast.setObjectName("settingsToast")
+        self.toast.setAlignment(Qt.AlignCenter)
+        self.toast.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.toast.hide()
+        self.toast_effect = QGraphicsOpacityEffect(self.toast)
+        self.toast.setGraphicsEffect(self.toast_effect)
+        self.toast_motion = QPropertyAnimation(self.toast_effect, b"opacity", self)
+        self.toast_motion.setDuration(180)
+        self.toast_motion.finished.connect(lambda: self.toast.hide() if self.toast_effect.opacity() < 0.05 else None)
+        self.toast_timer = QTimer(self, singleShot=True, interval=2600, timeout=lambda: self.fade_toast(0.0))
         self.wallpaper_target_name = ""
         self.wallpaper_preview_token = None
         self.wallpaper_edit_token = None
@@ -5236,6 +5503,10 @@ class SettingsWindow(QWidget):
                 font-size: 11px;
             }}
             QLabel#settingsKey {{ font-family: Consolas; }}
+            QLabel#settingsToast {{
+                background: {"rgba(255,255,255,235)" if light else "rgba(44,44,48,235)"};
+                border: 1px solid {line}; border-radius: 17px; padding: 0 16px; font-weight: 600;
+            }}
             QPushButton#settingsButton {{
                 background: {button}; border: 1px solid {line}; border-radius: 8px; padding: 4px 11px;
             }}
@@ -5425,8 +5696,86 @@ class SettingsWindow(QWidget):
             self.dock.add_trash()
         self.rebuild()
 
+    def show_toast(self, message: str) -> None:
+        """Confirmação discreta no rodapé, sem caixa de diálogo."""
+        self.toast.setText(message)
+        self.toast.adjustSize()
+        width = min(self.width() - 80, self.toast.sizeHint().width() + 32)
+        self.toast.setGeometry((self.width() - width) // 2, self.height() - 74, width, 34)
+        self.toast.show()
+        self.toast.raise_()
+        self.fade_toast(1.0)
+        self.toast_timer.start()
+
+    def fade_toast(self, target: float) -> None:
+        self.toast_motion.stop()
+        if not popup_animations_enabled():
+            self.toast_effect.setOpacity(target)
+            self.toast.setVisible(target > 0)
+            return
+        self.toast_motion.setStartValue(self.toast_effect.opacity())
+        self.toast_motion.setEndValue(target)
+        self.toast_motion.start()
+
+    def preset_values(self) -> dict[str, object]:
+        bar = self.group.top_bar
+        values: dict[str, object] = {}
+        for key in SETTINGS_PRESETS["balanced"][2]:
+            if key == "bar:top_bar_style":
+                values[key] = bar.surface if bar is not None else self.group.cfg.get("top_bar_style")
+            elif key == "bar:top_bar_clock_context":
+                values[key] = bar.clock_context if bar is not None else self.group.cfg.get("top_bar_clock_context")
+            else:
+                values[key] = self.group.cfg.get(key)
+        return values
+
+    def current_preset(self) -> str:
+        values = self.preset_values()
+        return next((key for key, (_name, _detail, preset) in SETTINGS_PRESETS.items()
+                     if preset == values), "custom")
+
+    def apply_values(self, values: dict[str, object]) -> None:
+        bar = self.group.top_bar
+        for key, value in values.items():
+            if key == "bar:top_bar_style":
+                if bar is not None:
+                    bar.set_surface(value)
+            elif key == "bar:top_bar_clock_context":
+                if bar is not None:
+                    bar.set_clock_context(value)
+            elif self.group.cfg.get(key) != value:
+                self.set_option(key, value)
+
+    def apply_preset(self, key: str) -> None:
+        if key not in SETTINGS_PRESETS or key == self.current_preset():
+            return
+        name, _detail, values = SETTINGS_PRESETS[key]
+        self.preset_undo = (name, self.preset_values())
+        self.apply_values(values)
+        log(f"perfil rápido aplicado: {name}")
+        self.show_toast(f"Perfil {name} aplicado")
+        QTimer.singleShot(0, self, self.rebuild)
+
+    def undo_preset(self) -> None:
+        if self.preset_undo is None:
+            return
+        name, values = self.preset_undo
+        self.preset_undo = None
+        self.apply_values(values)
+        self.show_toast(f"Perfil {name} desfeito")
+        QTimer.singleShot(0, self, self.rebuild)
+
     def page_appearance(self):
         cfg = self.group.cfg
+        current = self.current_preset()
+        card = self.card("Perfis rápidos")
+        options = [(name, key) for key, (name, _detail, _values) in SETTINGS_PRESETS.items()]
+        detail = (SETTINGS_PRESETS[current][1] if current in SETTINGS_PRESETS
+                  else "Personalizado: escolha um perfil ou ajuste cada opção abaixo.")
+        self.row(card, "Perfil", self.segmented(options, current, self.apply_preset), detail)
+        if self.preset_undo is not None:
+            self.row(card, f"Voltar ao que estava antes do perfil {self.preset_undo[0]}",
+                     self.button("Desfazer", self.undo_preset))
         card = self.card()
         self.row(card, "Tema", self.segmented(
             (("Automático", "auto"), ("Claro", "light"), ("Escuro", "dark")),
@@ -5749,16 +6098,28 @@ class SettingsWindow(QWidget):
         lead = self.dock
         card = self.card()
         managed = DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE
-        startup = self.switch(not managed and startup_enabled(), set_startup, enabled=not managed)
+        state = "off" if managed else startup_state()
+        startup = self.switch(state == "on", self.toggle_startup, enabled=not managed)
         if managed:
             startup.setToolTip("A inicialização automática está desativada nesta prévia.")
-        self.row(card, "Iniciar com o Windows", startup,
-                 "Indisponível na prévia de desenvolvimento." if managed else None)
+            detail = "Indisponível na prévia de desenvolvimento."
+        elif state == "stale":
+            detail = "A entrada atual abre outra cópia do Pingo Dock. Ative para corrigir."
+        else:
+            detail = None
+        self.row(card, "Iniciar com o Windows", startup, detail)
         card = self.card("Atalhos de teclado")
         self.row(card, "Ocultar o Dock",
                  self.keycaps(self.group.cfg["hotkey"] if lead is None or lead.hotkey_ok else None))
         self.row(card, "Navegar pelo Dock",
                  self.keycaps(DOCK_FOCUS_SHORTCUT if lead is None or lead.focus_hotkey_ok else None))
+        card = self.card("Backup e restauração",
+                         "Inclui preferências, apps do Dock, agenda e notas. Antes de importar ou "
+                         "restaurar, uma cópia dos dados atuais fica na pasta backups.")
+        self.row(card, "Exportar configurações", self.button("Exportar…", self.export_settings))
+        self.row(card, "Importar configurações", self.button("Importar…", self.import_settings))
+        self.row(card, "Restaurar padrões", self.button("Restaurar…", self.reset_settings),
+                 "Volta às preferências e apps iniciais. Agenda e notas continuam.")
         card = self.card("Ajuda e atualizações")
         self.row(card, "Como usar o Pingo Dock", self.button("Abrir", self.group.show_welcome))
         if lead is not None and lead.update_info:
@@ -5768,6 +6129,80 @@ class SettingsWindow(QWidget):
             self.row(card, "Atualizações", self.button("Procurar", lambda: lead.check_updates(manual=True)))
 
 
+
+    def toggle_startup(self, enabled: bool) -> None:
+        try:
+            set_startup(enabled)
+        except OSError as error:
+            log(f"não foi possível alterar Iniciar com o Windows: {error}")
+            QMessageBox.warning(self, "Iniciar com o Windows",
+                                "O Windows não permitiu alterar a inicialização automática "
+                                f"({error.strerror or error}). Verifique se alguma política ou "
+                                "antivírus bloqueia o registro do usuário.")
+        QTimer.singleShot(0, self, self.rebuild)
+
+    @staticmethod
+    def data_files() -> settings_backup.DataFiles:
+        return settings_backup.DataFiles(CONFIG_PATH, AGENDA_PATH, NOTES_PATH)
+
+    def export_settings(self) -> None:
+        suggested = Path.home() / "Documents" / f"PingoDock-backup-{time.strftime('%Y-%m-%d')}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Exportar configurações", str(suggested),
+                                              "Backup do Pingo Dock (*.json)")
+        if not path:
+            return
+        self.group.save()
+        try:
+            settings_backup.export_bundle(Path(path), self.data_files(), APP_VERSION)
+        except OSError as error:
+            QMessageBox.warning(self, "Exportar configurações",
+                                f"Não foi possível salvar o arquivo: {error.strerror or error}.")
+            return
+        log(f"configurações exportadas para {path}")
+        self.show_toast(f"Configurações exportadas para {Path(path).name}")
+
+    def import_settings(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Importar configurações", str(Path.home() / "Documents"),
+                                              "Backup do Pingo Dock (*.json)")
+        if not path:
+            return
+        try:
+            bundle = settings_backup.read_bundle(Path(path), DEFAULT_CONFIG)
+        except settings_backup.BackupError as error:
+            QMessageBox.warning(self, "Importar configurações", f"{error}\n\nNada foi alterado.")
+            return
+        answer = QMessageBox.question(
+            self, "Importar configurações",
+            "Substituir as configurações, a agenda e as notas atuais pelas do arquivo? "
+            "Uma cópia dos dados atuais fica guardada e o Pingo Dock será recarregado.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            return
+        self.apply_data_change(lambda: settings_backup.apply_bundle(bundle, self.data_files(), DATA_DIR / "backups"),
+                               f"configurações importadas de {path}")
+
+    def reset_settings(self) -> None:
+        answer = QMessageBox.question(
+            self, "Restaurar padrões",
+            "Voltar às preferências e aos apps iniciais do Pingo Dock? A agenda e as notas "
+            "continuam, e uma cópia das configurações atuais fica guardada.",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            return
+        self.apply_data_change(lambda: settings_backup.reset_config(self.data_files(), DATA_DIR / "backups"),
+                               "padrões de fábrica restaurados")
+
+    def apply_data_change(self, change, message: str) -> None:
+        """Grava sem o dock sobrescrever depois (save ao sair) e recarrega tudo."""
+        try:
+            saved = change()
+        except OSError as error:
+            QMessageBox.warning(self, "Pingo Dock", f"Não foi possível gravar: {error.strerror or error}. "
+                                                    "Os dados atuais foram mantidos.")
+            return
+        log(f"{message}; cópia anterior em {saved}" if saved else message)
+        lock_data_writes()
+        restart_app()
 
     @staticmethod
     def keycaps(shortcut):
@@ -5937,10 +6372,10 @@ def status_icon_with_shadow(pixmap, strength=1.0):
     shaded.setDevicePixelRatio(dpr)
     shaded.fill(Qt.transparent)
     painter = QPainter(shaded)
-    painter.setOpacity(0.18 * strength)
+    painter.setOpacity(0.2 * strength)
     for x, y in ((0, 1), (2, 1), (0.5, 2), (1.5, 2), (1, 2.5)):
         painter.drawPixmap(QPointF(x, y), mask)
-    painter.setOpacity(0.42 * strength)
+    painter.setOpacity(0.5 * strength)
     painter.drawPixmap(QPointF(1, 1.5), mask)
     painter.setOpacity(1)
     painter.drawPixmap(QPointF(1, 0.5), pixmap)
@@ -7499,6 +7934,8 @@ class TopBarClock(TopStatusButton):
         self.date_runs = ()
         self.context = None
         self.context_width = 0
+        self.appointment = None  # (texto da pílula, descrição, urgente)
+        self.appointment_width = 0
         self.setToolTip("Abrir calendário")
 
     def set_datetime(self, date, time):
@@ -7519,9 +7956,23 @@ class TopBarClock(TopStatusButton):
         self.update_description()
         self.update()
 
+    def set_appointment(self, appointment, width):
+        if (appointment, width) == (self.appointment, self.appointment_width):
+            return
+        self.appointment, self.appointment_width = appointment, width
+        self.fit_text()
+        self.update_description()
+        self.update()
+
+    def extra_width(self):
+        # O compromisso próximo tem prioridade sobre o contador de pendências.
+        return self.appointment_width if self.appointment else self.context_width
+
     def update_description(self):
         detail = ""
-        if self.context is not None and self.context_width:
+        if self.appointment and self.appointment_width:
+            detail = self.appointment[1]
+        elif self.context is not None and self.context_width:
             detail = ("Sem pendências" if not self.context else "1 pendência" if self.context == 1
                       else f"{self.context} pendências")
         self.setToolTip("Abrir calendário" + (f" · {detail}" if detail else ""))
@@ -7547,14 +7998,14 @@ class TopBarClock(TopStatusButton):
         return sum(widths) + separator + hour + round(16 * (self.property("statusScale") or 1.0))
 
     def fit_text(self):
-        self.setFixedWidth(self.base_width() + self.context_width)
+        self.setFixedWidth(self.base_width() + self.extra_width())
 
     def paint_content(self, painter):
         date, hour, widths, separator, hour_width = self.measure()
         date_width = sum(widths)
-        x = (self.width() - date_width - separator - hour_width - self.context_width) / 2
+        x = (self.width() - date_width - separator - hour_width - self.extra_width()) / 2
         ink = status_ink(self)
-        shadow = QColor(0, 0, 0, 130) if ink.lightness() >= 128 else QColor(0, 0, 0, 28)
+        shadow = QColor(0, 0, 0, 166) if ink.lightness() >= 128 else QColor(0, 0, 0, 28)
         muted = status_ink(self, 205 if ink.lightness() >= 128 else 220)
         for y, date_ink, separator_ink, hour_ink in (
                 (1, shadow, shadow, shadow), (0, muted, status_ink(self, 120), ink)):
@@ -7573,8 +8024,46 @@ class TopBarClock(TopStatusButton):
             painter.setFont(hour)
             painter.setPen(hour_ink)
             paint_status_number(painter, QRectF(left + separator, y, hour_width, self.height()), self.time_text)
-        if self.context_width:
+        if self.appointment and self.appointment_width:
+            self.paint_appointment(painter, x + date_width + separator + hour_width, date, muted, ink)
+        elif self.context_width:
             self.paint_context(painter, x + date_width + separator + hour_width, date, muted)
+
+    def paint_appointment(self, painter, left, font, muted, ink):
+        scale = self.property("statusScale") or 1.0
+        height = round(16 * scale)
+        gap = round(8 * scale)
+        rect = QRectF(left + gap, (self.height() - height) / 2, self.appointment_width - gap, height)
+        text, _description, urgent = self.appointment
+        alert = {"now": QColor("#ff453a"), "soon": QColor("#ffd60a")}.get(urgent)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(status_ink(self, 20))
+        painter.drawRoundedRect(rect, height / 2, height / 2)
+        inner = rect.adjusted(round(8 * scale), 0, -round(8 * scale), 0)
+        # Ponto discreto antes; amarelo nos últimos 5 minutos; vermelho na hora.
+        radius = 2.6 * scale
+        painter.setBrush(alert if alert is not None else status_ink(self, 110))
+        painter.drawEllipse(QPointF(inner.left() + radius, rect.center().y()), radius, radius)
+        inner.setLeft(inner.left() + 2 * radius + round(5 * scale))
+        font.setPixelSize(round(10 * scale))
+        painter.setFont(font)
+        # Tempo com algarismos de largura fixa (não pula a cada minuto); o título
+        # é que cede espaço, com reticências. Sombra de 1 px como no relógio.
+        metrics = painter.fontMetrics()
+        when, separator, title = text.partition(" · ")
+        when_width = min(inner.width(), status_number_width(metrics, when))
+        rest = metrics.elidedText(separator + title, Qt.ElideRight, max(0, int(inner.width() - when_width)))
+        light_ink = ink.lightness() >= 128
+        shadow = QColor(0, 0, 0, 150 if light_ink else 0)
+        for offset, pen in ((1, shadow), (0, ink if urgent else muted)):
+            if not pen.alpha():
+                continue
+            painter.setPen(pen)
+            line = inner.translated(0, offset)
+            paint_status_number(painter, QRectF(line.left(), line.top(), when_width, line.height()), when)
+            if separator:
+                painter.drawText(QRectF(line.left() + when_width, line.top(), line.width() - when_width,
+                                        line.height()), Qt.AlignLeft | Qt.AlignVCenter, rest)
 
     def paint_context(self, painter, left, font, ink):
         scale = self.property("statusScale") or 1.0
@@ -7729,6 +8218,224 @@ def read_notes():
     return content if isinstance(content, dict) else {}
 
 
+AGENDA_PATH = DATA_DIR / "agenda.json"
+APPOINTMENT_LEAD_SECS = 30 * 60   # a barra mostra o compromisso a partir de 30 min antes
+APPOINTMENT_GRACE_SECS = 10 * 60  # e mantém por 10 min depois do horário
+APPOINTMENT_URGENT_SECS = 5 * 60  # nos últimos 5 min (e depois do início) usa a cor de alerta
+APPOINTMENT_PATTERN = re.compile(r"\s*(\d{1,2})\s*(?::|h)\s*(\d{2})?\s*(.*)", re.IGNORECASE)
+
+
+def parse_appointment(text):
+    """'14:30 Reunião', '9h Dentista', '18h15 Academia' → ('14:30', 'Reunião').
+    Sem horário no começo, o compromisso vale para o dia todo (horário vazio)."""
+    text = " ".join(text.split())
+    match = APPOINTMENT_PATTERN.fullmatch(text)
+    if match:
+        hour, minute, title = int(match.group(1)), int(match.group(2) or 0), match.group(3).strip()
+        if hour < 24 and minute < 60 and title:
+            return f"{hour:02d}:{minute:02d}", title
+    return "", text
+
+
+def notification_state():
+    """Estado de notificações do Windows (QUNS_*); 0 quando não dá para saber."""
+    state = ctypes.c_int(0)
+    try:
+        if shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0:
+            return 0
+    except (AttributeError, OSError):
+        return 0
+    return state.value
+
+
+def play_notification_sound():
+    try:
+        import winsound
+        winsound.PlaySound("Notification.Default", winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except (ImportError, RuntimeError):
+        pass
+
+
+APPOINTMENT_REPEATS = (("", "Não repete"), ("daily", "Todo dia"), ("weekdays", "Dias úteis"),
+                       ("weekly", "Toda semana"), ("monthly", "Todo mês"))
+
+
+class Agenda(QObject):
+    """Compromissos do calendário, salvos em agenda.json na pasta de dados."""
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.entries = []
+        try:
+            content = json.loads(AGENDA_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            content = []
+        for entry in content if isinstance(content, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            date = QDate.fromString(str(entry.get("date", "")), Qt.ISODate)
+            time_text = str(entry.get("time", ""))
+            title = str(entry.get("title", "")).strip()
+            if date.isValid() and title and (not time_text or QTime.fromString(time_text, "HH:mm").isValid()):
+                repeat = str(entry.get("repeat", ""))
+                notified = entry.get("notified")
+                if notified is True:  # formato antigo: só o dia do compromisso
+                    notified = date.toString(Qt.ISODate)
+                self.entries.append({"id": str(entry.get("id") or uuid.uuid4().hex), "date": date.toString(Qt.ISODate),
+                                     "time": time_text, "title": title[:120],
+                                     "repeat": repeat if repeat in dict(APPOINTMENT_REPEATS) else "",
+                                     "notified": notified if isinstance(notified, str) else "",
+                                     "done": str(entry.get("done", "")), "snooze": str(entry.get("snooze", ""))})
+        self.entries.sort(key=self.sort_key)
+
+    @staticmethod
+    def sort_key(entry):
+        return entry["date"], entry["time"] or "", entry["title"].casefold()
+
+    def save(self):
+        if DATA_WRITES_LOCKED:
+            return
+        try:
+            AGENDA_PATH.parent.mkdir(parents=True, exist_ok=True)
+            AGENDA_PATH.write_text(json.dumps(self.entries, indent=2, ensure_ascii=False), encoding="utf-8")
+        except OSError as error:
+            log(f"não foi possível salvar a agenda: {error}")
+
+    @staticmethod
+    def occurs(entry, date):
+        """Se o compromisso acontece nesse dia, contando as repetições a partir do
+        dia em que foi marcado."""
+        start = QDate.fromString(entry["date"], Qt.ISODate)
+        if date == start:
+            return True
+        repeat = entry.get("repeat", "")
+        if not repeat or date < start:
+            return False
+        if repeat == "daily":
+            return True
+        if repeat == "weekdays":
+            return date.dayOfWeek() <= 5
+        if repeat == "weekly":
+            return date.dayOfWeek() == start.dayOfWeek()
+        if repeat == "monthly":  # dia 31 cai no último dia dos meses mais curtos
+            return date.day() == min(start.day(), date.daysInMonth())
+        return False
+
+    def on(self, date):
+        """Ocorrências do dia; nas repetições, "date" passa a ser o dia exibido."""
+        key = date.toString(Qt.ISODate)
+        found = [dict(entry, date=key, start=entry["date"])
+                 for entry in self.entries if self.occurs(entry, date)]
+        found.sort(key=self.sort_key)
+        return found
+
+    def busy_dates(self, first, days=42):
+        return {first.addDays(index).toString(Qt.ISODate) for index in range(days)
+                if any(self.occurs(entry, first.addDays(index)) for entry in self.entries)}
+
+    def add(self, date, time_text, title, repeat=""):
+        self.entries.append({"id": uuid.uuid4().hex, "date": date.toString(Qt.ISODate),
+                             "time": time_text, "title": title[:120], "repeat": repeat, "notified": "",
+                             "done": "", "snooze": ""})
+        self.entries.sort(key=self.sort_key)
+        self.save()
+        self.changed.emit()
+
+    def update(self, entry_id, date, time_text, title, repeat=""):
+        for entry in self.entries:
+            if entry["id"] == entry_id:
+                entry.update(date=date.toString(Qt.ISODate), time=time_text, title=title[:120],
+                             repeat=repeat, notified="", done="", snooze="")
+                break
+        else:
+            return
+        self.entries.sort(key=self.sort_key)
+        self.save()
+        self.changed.emit()
+
+    def mark_notified(self, entry_id, date_key):
+        for entry in self.entries:
+            if entry["id"] == entry_id:
+                entry["notified"] = date_key
+                entry["snooze"] = ""
+                self.save()
+                return
+
+    def complete(self, entry_id, date_key):
+        """Concluir pelo aviso: a ocorrência some da barra e fica riscada no dia."""
+        for entry in self.entries:
+            if entry["id"] == entry_id:
+                entry.update(done=date_key, notified=date_key, snooze="")
+                self.save()
+                self.changed.emit()
+                return
+
+    def snooze(self, entry_id, when):
+        """Adiar: o aviso volta em "when" (QDateTime), sem mudar o compromisso."""
+        for entry in self.entries:
+            if entry["id"] == entry_id:
+                entry["snooze"] = when.toString(Qt.ISODate)
+                self.save()
+                self.changed.emit()
+                return
+
+    def remove(self, entry_id):
+        before = len(self.entries)
+        self.entries = [entry for entry in self.entries if entry["id"] != entry_id]
+        if len(self.entries) != before:
+            self.save()
+            self.changed.emit()
+
+    def due(self, now):
+        """Compromissos que já chegaram ao horário e ainda não avisaram. A janela de
+        10 min cobre o PC suspenso, o Dock reiniciando ou a virada do minuto."""
+        result = []
+        for entry, remaining in self.nearby(now):
+            if entry["notified"] != entry["date"] and -APPOINTMENT_GRACE_SECS <= remaining <= 0:
+                result.append((entry, remaining))
+        for entry in self.entries:
+            when = QDateTime.fromString(entry.get("snooze", ""), Qt.ISODate)
+            if when.isValid() and -APPOINTMENT_GRACE_SECS <= math.ceil(now.msecsTo(when) / 1000) <= 0:
+                key = when.date().toString(Qt.ISODate)
+                if entry["done"] != key and not any(item["id"] == entry["id"] for item, _ in result):
+                    result.append((dict(entry, date=key, start=entry["date"]), 0))
+        return result
+
+    def nearby(self, now):
+        """Ocorrências com horário de ontem, hoje e amanhã, em ordem, com os
+        segundos que faltam para cada uma."""
+        result = []
+        for offset in (-1, 0, 1):
+            date = now.date().addDays(offset)
+            for entry in self.on(date):
+                if entry["time"]:
+                    start = QDateTime(date, QTime.fromString(entry["time"], "HH:mm"))
+                    result.append((entry, math.ceil(now.msecsTo(start) / 1000)))
+        return result
+
+    def upcoming(self, now):
+        """O compromisso com horário que deve aparecer na barra agora, e quantos
+        segundos faltam (negativo depois que começou)."""
+        snoozed = {}
+        for entry in self.entries:
+            when = QDateTime.fromString(entry.get("snooze", ""), Qt.ISODate)
+            if when.isValid():
+                remaining = math.ceil(now.msecsTo(when) / 1000)
+                if remaining >= -APPOINTMENT_GRACE_SECS:
+                    snoozed[entry["id"]] = (dict(entry, date=when.date().toString(Qt.ISODate),
+                                                 start=entry["date"]), remaining)
+        candidates = [item for item in self.nearby(now) if item[0]["id"] not in snoozed]
+        candidates += snoozed.values()  # adiado: a pílula conta até o novo horário
+        candidates.sort(key=lambda item: item[1])
+        for entry, remaining in candidates:
+            if entry["done"] == entry["date"]:
+                continue
+            if -APPOINTMENT_GRACE_SECS <= remaining <= APPOINTMENT_LEAD_SECS:
+                return entry, remaining
+        return None, 0
+
+
 class NotesButton(TopStatusButton):
     """Indicador de notas: folha com linhas, com um ponto quando há pendências."""
 
@@ -7762,6 +8469,20 @@ class NotesButton(TopStatusButton):
         painter.end()
         self.setIcon(status_icon_with_shadow(pixmap))
 
+
+# Perfis rápidos: só opções que já existem (o backup e a restauração de padrões
+# continuam valendo sem mudança). Chaves "bar:" vão para a Barra Superior.
+SETTINGS_PRESETS: dict[str, tuple[str, str, dict[str, object]]] = {
+    "balanced": ("Equilibrado", "Vidro fosco, ampliação e animações.",
+                 {"blur": True, "magnify": True, "window_dock_animation": True, "autohide": False,
+                  "bar:top_bar_style": "dock", "bar:top_bar_clock_context": "none"}),
+    "focus": ("Foco", "Dock oculto até levar o mouse à borda, sem ampliação.",
+              {"blur": True, "magnify": False, "window_dock_animation": True, "autohide": True,
+               "bar:top_bar_style": "dock", "bar:top_bar_clock_context": "none"}),
+    "light": ("Leve", "Sem desfoque nem animação das janelas, para priorizar fluidez e bateria.",
+              {"blur": False, "magnify": False, "window_dock_animation": False, "autohide": False,
+               "bar:top_bar_style": "black", "bar:top_bar_clock_context": "none"}),
+}
 
 TOP_BAR_SURFACES = (
     ("dock", "Igual ao Dock"),
@@ -8166,6 +8887,7 @@ class ControlGlassPopup(BarPopup):
     max_height = 430
     shadow_inset = 10
     opening_scale = 0.94
+    opening_shift = 7
 
     def __init__(self, bar, flags=Qt.Popup):
         super().__init__(bar, flags)
@@ -8262,7 +8984,7 @@ class ControlGlassPopup(BarPopup):
         scale = self.opening_scale + (1 - self.opening_scale) * progress
         bounds = self.target_rect
         width, height = round(bounds.width() * scale), round(bounds.height() * scale)
-        shift = round(7 * (1 - progress))
+        shift = round(self.opening_shift * (1 - progress))
         top = bounds.bottom() - height + 1 + shift if self.anchor_above else bounds.top() - shift
         self.setGeometry(bounds.right() - width + 1, top, width, height)
         self.setWindowOpacity(progress)
@@ -8298,6 +9020,29 @@ class ControlGlassPopup(BarPopup):
         super().hideEvent(event)
 
 
+START_ACTION_PREFIX = "pingo-action:"
+
+
+def known_folder(name: str) -> Path:
+    """Pasta do usuário (Documentos, Downloads, Área de Trabalho), inclusive quando
+    foi movida para outro disco ou para o OneDrive."""
+    ids = {"Documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+           "Downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+           "Desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}"}
+    try:
+        guid = (ctypes.c_byte * 16)()
+        ole32.CLSIDFromString(ids[name], ctypes.byref(guid))
+        path = ctypes.c_void_p()
+        if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)) == 0:
+            try:
+                return Path(ctypes.wstring_at(path.value))
+            finally:
+                ole32.CoTaskMemFree(path)
+    except (AttributeError, OSError, KeyError, ctypes.ArgumentError):
+        pass
+    return Path.home() / name
+
+
 class StartLauncher(ControlGlassPopup):
     MAX_CACHED_ICONS = 48
     opening_scale = 0.95
@@ -8309,7 +9054,7 @@ class StartLauncher(ControlGlassPopup):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setObjectName("startLauncher")
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Buscar aplicativos")
+        self.search.setPlaceholderText("Buscar apps e ações")
         self.search.setAccessibleName("Buscar aplicativos")
         self.search.setFixedHeight(36)
         self.search_icon_action = self.search.addAction(QIcon(), QLineEdit.LeadingPosition)
@@ -8336,9 +9081,7 @@ class StartLauncher(ControlGlassPopup):
         self.account = StartAccountButton()
         self.account.setObjectName("startAccount")
         self.account.installEventFilter(self)
-        self.account.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.account.setFixedSize(180, 34)
-        self.account.setIconSize(QSize(24, 24))
         self.account.clicked.connect(lambda: self.open_location("ms-settings:yourinfo"))
         footer_panel = QWidget()
         footer_panel.setObjectName("startFooter")
@@ -8461,6 +9204,11 @@ class StartLauncher(ControlGlassPopup):
         control, hover, pressed = panel_control_colors(light)
         self.section_color = QColor(muted)
         self.footer_color = QColor(text)
+        self.footer_rest = QColor(text)
+        self.footer_rest.setAlpha(184)
+        account_hover = QColor(text)
+        account_hover.setAlpha(20)
+        self.account.set_colors(QColor(text), account_hover)
         palette = self.apps.palette()
         palette.setColor(QPalette.Text, QColor(text))
         palette.setColor(QPalette.WindowText, QColor(text))
@@ -8488,16 +9236,14 @@ class StartLauncher(ControlGlassPopup):
             QScrollBar:vertical {{ width: 5px; }}
             QScrollBar::handle:vertical {{ margin: 0; border-radius: 2px; background: {rule}; }}
             QLabel {{ color: {muted}; padding: 6px; }}
-            QWidget#startFooter {{ border-top: 1px solid {rule}; }}
+            QWidget#startFooter {{ border-top: 1px solid rgba({ink.red()}, {ink.green()}, {ink.blue()}, 22); }}
             QToolButton {{ background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; }}
             QToolButton:hover {{ background: {hover}; }}
             QToolButton:pressed {{ background: {pressed}; }}
             QToolButton:focus {{ border-color: rgba(10, 132, 255, 150); }}
             QToolButton[footerIcon="true"] {{ background: transparent; padding: 0; border-radius: 8px; }}
             QToolButton[footerIcon="true"]:hover {{ background: {hover}; }}
-            QToolButton#startAccount {{
-                border-radius: 8px; padding: 4px 24px 4px 4px; font-weight: 600;
-            }}
+            QToolButton#startAccount {{ background: transparent; border: 0; padding: 0; }}
         """)
         self.search_icon_action.setIcon(self.search_icon(QColor(muted)))
         self.clear_search.setIcon(self.footer_icon("\ue711", 16))
@@ -8538,11 +9284,11 @@ class StartLauncher(ControlGlassPopup):
     def create_submenu(self):
         return DockContextMenu(self, light=self.dock.theme_name == "light")
 
-    def footer_icon(self, glyph, size):
+    def footer_icon(self, glyph, size, active=True):
         pixmap = QPixmap(size, size)
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
-        painter.setPen(self.footer_color)
+        painter.setPen(self.footer_color if active else self.footer_rest)
         font = QFont("Segoe MDL2 Assets")
         font.setPixelSize(size - 2)
         painter.setFont(font)
@@ -8552,13 +9298,9 @@ class StartLauncher(ControlGlassPopup):
 
     def refresh_footer(self):
         for button, glyph in self.footer_icons:
-            button.setIcon(self.footer_icon(glyph, 18))
+            button.setIcon(self.footer_icon(glyph, 18, button.underMouse()))
         self.account.setAccessibleName(self.account_name)
         self.account.setToolTip(self.account_name)
-        text_width = self.account.width() - self.account.iconSize().width() - 36
-        self.account.setText(QFontMetrics(self.account.font()).elidedText(
-            self.account_name, Qt.ElideRight, text_width
-        ))
         avatar = QPixmap(56, 56)
         avatar.fill(Qt.transparent)
         painter = QPainter(avatar)
@@ -8577,7 +9319,7 @@ class StartLauncher(ControlGlassPopup):
                                                 Qt.SmoothTransformation)
             painter.drawPixmap((56 - cropped.width()) // 2, (56 - cropped.height()) // 2, cropped)
         painter.end()
-        self.account.setIcon(QIcon(avatar))
+        self.account.set_profile(self.account_name, avatar)
 
     def load_account_photo(self, sid):
         if not isinstance(sid, str) or not re.fullmatch(r"S-1-(?:\d+-)*\d+", sid):
@@ -8727,6 +9469,24 @@ class StartLauncher(ControlGlassPopup):
                 item = self.add_app(self.apps, name, target, folder)
                 if selected_target == target:
                     self.apps.setCurrentItem(item)
+            actions = self.matching_actions(query)
+            if actions:
+                # Ações do Pingo Dock depois dos apps: o app procurado continua no topo.
+                header = QTreeWidgetItem(self.apps, ["Ações rápidas"])
+                header.setFlags(Qt.ItemIsEnabled)
+                header.setForeground(0, self.section_color)
+                font = self.apps.font()
+                font.setPixelSize(11)
+                font.setBold(True)
+                header.setFont(0, font)
+                for key, name, detail in actions:
+                    item = QTreeWidgetItem(header, [name])
+                    item.setData(0, Qt.UserRole, f"{START_ACTION_PREFIX}{key}")
+                    item.setToolTip(0, detail)
+                    item.setIcon(0, self.action_icon(key))
+                    if selected_target == f"{START_ACTION_PREFIX}{key}":
+                        self.apps.setCurrentItem(item)
+                header.setExpanded(True)
         else:
             tree = {}
             for folder, name, target in self.entries:
@@ -8745,9 +9505,74 @@ class StartLauncher(ControlGlassPopup):
         self.status.setText({
             "loading": "Carregando aplicativos…",
             "error": "Catálogo de aplicativos indisponível.",
-            "ready": "Nenhum aplicativo encontrado.",
+            "ready": f"Nada encontrado para “{self.search.text().strip()}”.\nTente outro nome ou parte dele."
+                     if query else "Nenhum aplicativo encontrado.",
         }[self.catalog_state])
         self.decorate_visible()
+
+    def start_actions(self) -> list[tuple[str, str, str, str]]:
+        """(chave, nome, palavras extras para a busca, descrição) das ações rápidas."""
+        actions = [
+            ("settings", "Configurações do Pingo Dock", "ajustes preferencias opcoes pingo dock",
+             "Abre as Configurações do Pingo Dock"),
+            ("appearance", "Aparência e perfis rápidos", "tema perfil foco leve equilibrado visual",
+             "Abre Configurações › Aparência"),
+            ("wallpaper", "Papel de parede", "fundo wallpaper imagem tela",
+             "Abre Configurações › Papel de parede"),
+            ("toggle_dock", "Ocultar ou mostrar o Dock", "esconder exibir dock barra",
+             "O mesmo que o atalho " + str(self.dock.group.cfg.get("hotkey", ""))),
+            ("documents", "Documentos", "pasta arquivos meus documentos", "Abre a pasta Documentos"),
+            ("downloads", "Downloads", "pasta baixados transferencias", "Abre a pasta Downloads"),
+            ("desktop", "Área de Trabalho", "pasta desktop", "Abre a pasta da Área de Trabalho"),
+        ]
+        if self.dock.group.top_bar is not None:
+            actions += [
+                ("new_appointment", "Novo compromisso", "agenda evento lembrete marcar calendario",
+                 "Abre o calendário pronto para marcar"),
+                ("calendar", "Agenda e calendário", "compromissos eventos dia mes",
+                 "Abre o calendário da barra superior"),
+                ("notes", "Notas e tarefas", "anotacoes lembretes pendencias",
+                 "Abre as notas da barra superior"),
+            ]
+        return actions
+
+    def matching_actions(self, query: str) -> list[tuple[str, str, str]]:
+        found = []
+        for key, name, words, detail in self.start_actions():
+            rank = self.search_rank(query, self.search_key(name), self.search_key(words))
+            if rank is not None:
+                found.append((rank, key, name, detail))
+        return [(key, name, detail) for _rank, key, name, detail in sorted(found)]
+
+    def action_icon(self, key: str) -> QIcon:
+        folder = {"documents": "Documents", "downloads": "Downloads", "desktop": "Desktop"}.get(key)
+        if folder is not None:
+            return self.folder_icon
+        return pingo_icon()
+
+    def run_action(self, key: str) -> None:
+        group = self.dock.group
+        bar = group.top_bar
+        folders = {"documents": "Documents", "downloads": "Downloads", "desktop": "Desktop"}
+        if key in folders:
+            path = known_folder(folders[key])
+            try:
+                os.startfile(str(path))
+            except OSError as error:
+                log(f"não foi possível abrir {path}: {error}")
+            return
+        if key in ("settings", "appearance", "wallpaper"):
+            group.show_settings(None if key == "settings" else key)
+        elif key == "toggle_dock":
+            self.dock.toggle_visibility()
+        elif bar is not None and key in ("new_appointment", "calendar"):
+            def open_calendar() -> None:
+                bar.calendar.open_on(QDate.currentDate(), bar.clock)
+                if key == "new_appointment":
+                    bar.calendar.new_entry.setFocus()
+            QTimer.singleShot(240, open_calendar)  # depois do Iniciar fechar (popups do Qt)
+        elif bar is not None and key == "notes":
+            QTimer.singleShot(240, bar.toggle_notes)
 
     @staticmethod
     def search_rank(query, name, folder):
@@ -8843,7 +9668,7 @@ class StartLauncher(ControlGlassPopup):
                 if item.icon(0).cacheKey() != icon.cacheKey():
                     item.setIcon(0, icon)
                 visible[id(item)] = item
-            elif target:
+            elif target and not target.startswith(START_ACTION_PREFIX):
                 targets.append(target)
             item = self.apps.itemBelow(item)
         for key, old in self.decorated_items.items():
@@ -8887,7 +9712,10 @@ class StartLauncher(ControlGlassPopup):
         self.flush_search()  # Enter não pode usar a lista de antes do debounce
         item = self.apps.currentItem()
         if item is None and self.search.text():
+            # Primeiro resultado que dá para abrir (pula o título "Ações rápidas").
             item = self.apps.topLevelItem(0)
+            while item is not None and not item.flags() & Qt.ItemIsSelectable:
+                item = self.apps.itemBelow(item)
         if item is not None:
             self.activate_entry(item)
 
@@ -8896,6 +9724,13 @@ class StartLauncher(ControlGlassPopup):
         if not target:
             if item.flags() & Qt.ItemIsSelectable and item.childCount():
                 item.setExpanded(not item.isExpanded())
+            return
+        if target.startswith(START_ACTION_PREFIX):
+            self.close()
+            try:
+                self.run_action(target[len(START_ACTION_PREFIX):])
+            except Exception:
+                log_failure("ação rápida do Iniciar")
             return
         try:
             os.startfile(target)
@@ -8984,10 +9819,21 @@ class StartLauncher(ControlGlassPopup):
             QProcess.startDetached("shutdown.exe", [operation, "/t", "0"])
 
     def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Enter, QEvent.Leave):
+            # Ícones do rodapé: tom secundário em repouso, cor cheia com o mouse.
+            for button, glyph in self.footer_icons:
+                if watched is button:
+                    button.setIcon(self.footer_icon(glyph, 18, event.type() == QEvent.Enter))
         if event.type() == QEvent.KeyPress and watched in (self.search, self.apps):
             key = event.key()
             if key == Qt.Key_Escape:
-                self.close()
+                # Esc limpa a busca primeiro; com a busca vazia, fecha o Iniciar.
+                if self.search.text():
+                    self.search.clear()
+                    self.flush_search()
+                    self.search.setFocus()
+                else:
+                    self.close()
                 return True
             if watched is self.search and key in (Qt.Key_Down, Qt.Key_Up):
                 self.flush_search()  # a navegação percorre a lista já filtrada
@@ -9487,6 +10333,9 @@ class CalendarPopup(ControlGlassPopup):
     padding = 22
     grid_top = 70
     max_cell = 34
+    entry_row = 24
+    max_entries = 5
+    field_height = 32
 
     def __init__(self, bar):
         super().__init__(bar)
@@ -9512,6 +10361,70 @@ class CalendarPopup(ControlGlassPopup):
         )
         for button in self.navigation:
             button.setParent(self)
+        self.agenda = bar.agenda
+        self.agenda.changed.connect(self.agenda_changed)
+        self.entry_hover = None
+        self.composing = False
+        self.editing_id = None
+        self.editing_day = self.editing_start = None
+        self.focus_id = None
+        self.removing_id = None
+        self.removing_opacity = 1.0
+        self.remove_motion = QVariantAnimation(self)
+        self.remove_motion.setDuration(170)
+        self.remove_motion.setEasingCurve(QEasingCurve.OutCubic)
+        self.remove_motion.valueChanged.connect(self.set_removing_opacity)
+        self.remove_motion.finished.connect(self.finish_remove)
+        self.time_from_text = False
+        self.new_entry = QLineEdit()
+        self.new_entry.setPlaceholderText("Novo compromisso")
+        self.new_entry.setAccessibleName("Título do novo compromisso")
+        self.new_entry.setMaxLength(140)
+        self.new_entry.setFixedHeight(self.field_height)
+        self.new_entry.addAction(NotesPopup.add_icon(), QLineEdit.LeadingPosition).triggered.connect(
+            lambda: self.new_entry.setFocus())
+        self.new_entry.returnPressed.connect(self.add_entry)
+        self.new_entry.textEdited.connect(self.entry_text_edited)
+        self.new_entry.installEventFilter(self)
+        self.entry_field = NotesField(self, self.new_entry, radius=10)
+        # Segunda linha, que aparece ao escrever: horário, dia todo e adicionar.
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.time_edit.setAlignment(Qt.AlignCenter)
+        self.time_edit.setAccessibleName("Horário do compromisso")
+        self.time_edit.setToolTip("Horário · use ↑/↓ ou a roda do mouse")
+        self.time_edit.setWrapping(True)
+        self.time_edit.setFrame(False)
+        self.time_edit.setFixedHeight(self.field_height - 2)
+        self.time_edit.installEventFilter(self)
+        self.time_field = NotesField(self, self.time_edit, radius=10)
+        self.all_day = QPushButton("Dia todo", self)
+        self.all_day.setObjectName("agendaChip")
+        self.all_day.setCheckable(True)
+        self.all_day.setFocusPolicy(Qt.NoFocus)
+        self.all_day.setCursor(Qt.PointingHandCursor)
+        self.all_day.toggled.connect(self.all_day_toggled)
+        self.repeat = ""
+        self.repeat_button = QPushButton(self)
+        self.repeat_button.setObjectName("agendaChip")
+        self.repeat_button.setCheckable(True)
+        self.repeat_button.setFocusPolicy(Qt.NoFocus)
+        self.repeat_button.setCursor(Qt.PointingHandCursor)
+        self.repeat_button.setToolTip("Repetir · clique para trocar (botão direito volta)")
+        self.repeat_button.clicked.connect(lambda: self.cycle_repeat(1))
+        self.repeat_button.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.repeat_button.customContextMenuRequested.connect(lambda _pos: self.cycle_repeat(-1))
+        self.set_repeat("")
+        self.add_button = QPushButton("Adicionar", self)
+        self.add_button.setObjectName("agendaAdd")
+        self.add_button.setFocusPolicy(Qt.NoFocus)
+        self.add_button.setCursor(Qt.PointingHandCursor)
+        self.add_button.clicked.connect(self.add_entry)
+        for widget in (self.time_field, self.all_day, self.repeat_button, self.add_button):
+            widget.setFixedHeight(self.field_height)
+            widget.hide()
+        self.add_button.setEnabled(False)
         self.reset(animate=False)
         self.apply_surface(bar.effective_surface())
 
@@ -9526,10 +10439,264 @@ class CalendarPopup(ControlGlassPopup):
         for button in self.navigation:
             button.setProperty("statusInk", self.ink)
             button.update()
+        light = surface_uses_dark_ink(surface)
+        rim = self.rim.name(QColor.HexArgb)
+        self.setStyleSheet(f"""
+            QLineEdit, QTimeEdit {{ background: transparent; border: 0; color: {self.ink.name()};
+                selection-color: white; selection-background-color: {CONTROL_ACCENT.name()}; font-size: 13px; }}
+            QTimeEdit {{ font-weight: 600; }}
+            QTimeEdit::up-button, QTimeEdit::down-button {{ subcontrol-origin: border; width: 0px; border: 0; }}
+            QTimeEdit:disabled {{ color: {self.secondary.name()}; }}
+            QPushButton#agendaChip {{ background: transparent; border: 1px solid {rim}; border-radius: 10px;
+                color: {self.secondary.name()}; font-size: 12px; padding: 0 12px; }}
+            QPushButton#agendaChip:hover {{ background: {self.highlight.name(QColor.HexArgb)}; }}
+            QPushButton#agendaChip:checked {{ background: {CONTROL_ACCENT.name()}; border-color: {CONTROL_ACCENT.name()};
+                color: white; }}
+            QPushButton#agendaAdd {{ background: {CONTROL_ACCENT.name()}; border: 0; border-radius: 10px;
+                color: white; font-size: 12px; font-weight: 600; padding: 0 14px; }}
+            QPushButton#agendaAdd:hover {{ background: {CONTROL_ACCENT.lighter(112).name()}; }}
+            QPushButton#agendaAdd:disabled {{ background: {self.neutral.name(QColor.HexArgb)};
+                color: {self.secondary.name()}; }}
+        """)
+        palette = self.new_entry.palette()
+        placeholder = QColor(self.secondary)
+        placeholder.setAlpha(168)
+        palette.setColor(QPalette.PlaceholderText, placeholder)
+        self.new_entry.setPalette(palette)
+        self.entry_field.update()
+
+    # ---- compromissos -------------------------------------------------------
+    def day_entries(self):
+        return self.agenda.on(self.selected)
+
+    def entry_rows(self):
+        count = len(self.day_entries())
+        return min(count, self.max_entries) + (1 if count > self.max_entries else 0)
+
+    def footer_extra(self):
+        rows = self.entry_rows()
+        composer = 2 * (self.field_height + 8) if self.composing else 0
+        return rows * self.entry_row + (6 if rows else 0) + self.field_height + 8 + composer
+
+    def footer_top(self):
+        return int(self.cell_rect(41).bottom()) + 6
+
+    def entry_rect(self, index):
+        top = self.footer_top() + 50 + index * self.entry_row
+        return QRectF(self.padding, top, self.width() - 2 * self.padding, self.entry_row)
+
+    def remove_rect(self, index):
+        rect = self.entry_rect(index)
+        return QRectF(rect.right() - 22, rect.top() + 2, 22, rect.height() - 4)
+
+    def edit_rect(self, index):
+        return self.remove_rect(index).translated(-24, 0)
+
+    def set_removing_opacity(self, value):
+        self.removing_opacity = value
+        self.update()
+
+    def remove_entry(self, item):
+        """Excluir: a linha esmaece e só então sai da agenda."""
+        if item["id"] == self.editing_id:
+            self.new_entry.clear()
+            self.set_composing(False)
+        if self.removing_id is not None:
+            self.remove_motion.stop()
+            self.finish_remove()
+        self.removing_id = item["id"]
+        if popup_animations_enabled():
+            self.remove_motion.setStartValue(1.0)
+            self.remove_motion.setEndValue(0.0)
+            self.remove_motion.start()
+        else:
+            self.finish_remove()
+
+    def finish_remove(self):
+        entry_id, self.removing_id = self.removing_id, None
+        self.removing_opacity = 1.0
+        if entry_id is not None:
+            self.agenda.remove(entry_id)
+
+    def place_field(self):
+        rows = self.entry_rows()
+        top = self.footer_top() + 50 + rows * self.entry_row + (6 if rows else 0)
+        width = self.width() - 2 * self.padding
+        self.entry_field.setGeometry(self.padding, top, width, self.field_height)
+        row = top + self.field_height + 8
+        half = (width - 8) // 2
+        self.time_field.setGeometry(self.padding, row, half, self.field_height)
+        self.all_day.setGeometry(self.padding + width - half, row, half, self.field_height)
+        row += self.field_height + 8
+        repeat = max(self.repeat_button.sizeHint().width(), half)
+        self.repeat_button.setGeometry(self.padding, row, repeat, self.field_height)
+        add = self.add_button.sizeHint().width()
+        self.add_button.setGeometry(self.padding + width - add, row, add, self.field_height)
+
+    def set_repeat(self, repeat):
+        self.repeat = repeat
+        label = dict(APPOINTMENT_REPEATS)[repeat]
+        self.repeat_button.setText(f"↻  {label}")
+        self.repeat_button.setChecked(bool(repeat))
+        self.repeat_button.setAccessibleName(f"Repetição: {label}")
+
+    def cycle_repeat(self, step):
+        keys = [key for key, _label in APPOINTMENT_REPEATS]
+        self.set_repeat(keys[(keys.index(self.repeat) + step) % len(keys)])
+        self.place_field()
+        self.new_entry.setFocus()
+
+    def default_time(self):
+        """Próxima meia hora cheia hoje; 09:00 em outros dias."""
+        if self.selected != QDate.currentDate():
+            return QTime(9, 0)
+        now = QTime.currentTime()
+        minutes = (now.hour() * 60 + now.minute()) // 30 * 30 + 30
+        return QTime(min(23, minutes // 60), minutes % 60 if minutes < 24 * 60 else 30)
+
+    def set_composing(self, composing):
+        if composing == self.composing:
+            return
+        self.composing = composing
+        if not composing and self.editing_id is not None:
+            self.editing_id = None
+            self.editing_day = self.editing_start = None
+            self.add_button.setText("Adicionar")
+            self.new_entry.setPlaceholderText("Novo compromisso")
+        if composing:
+            self.time_from_text = False
+            with QSignalBlocker(self.all_day):
+                self.all_day.setChecked(False)
+            self.time_edit.setEnabled(True)
+            self.time_field.setEnabled(True)
+            self.fade_time_field(True)
+            self.time_edit.setTime(self.default_time())
+            self.set_repeat("")
+        for widget in (self.time_field, self.all_day, self.repeat_button, self.add_button):
+            widget.setVisible(composing)
+        self.place_field()
+        self.resize_to_content()
+        self.update()
+
+    def entry_text_edited(self, text):
+        self.set_composing(True)
+        time_text, title = parse_appointment(text)
+        if time_text:
+            # "14:30 Reunião" continua valendo: o horário digitado preenche o campo.
+            self.time_from_text = True
+            with QSignalBlocker(self.all_day):
+                self.all_day.setChecked(False)
+            self.time_edit.setEnabled(True)
+            self.time_edit.setTime(QTime.fromString(time_text, "HH:mm"))
+        self.add_button.setEnabled(bool(title.strip()))
+
+    def fade_time_field(self, enabled):
+        effect = self.time_field.graphicsEffect()
+        if effect is None:
+            effect = QGraphicsOpacityEffect(self.time_field)
+            effect.setOpacity(1.0)
+            self.time_field.setGraphicsEffect(effect)
+            self.time_fade = QPropertyAnimation(effect, b"opacity", self)
+            self.time_fade.setDuration(160)
+            self.time_fade.setEasingCurve(QEasingCurve.OutCubic)
+        self.time_fade.stop()
+        target = 1.0 if enabled else 0.38
+        if popup_animations_enabled() and self.time_field.isVisible():
+            self.time_fade.setStartValue(effect.opacity())
+            self.time_fade.setEndValue(target)
+            self.time_fade.start()
+        else:
+            effect.setOpacity(target)
+
+    def start_edit(self, entry):
+        """Clique num compromisso: carrega no criador para alterar título, horário
+        ou dia (escolher outro dia no calendário move o compromisso)."""
+        self.set_composing(True)
+        self.editing_id = entry["id"]
+        self.editing_day, self.editing_start = entry["date"], entry.get("start", entry["date"])
+        self.set_repeat(entry.get("repeat", ""))
+        self.new_entry.setText(entry["title"])
+        self.new_entry.setPlaceholderText("Título do compromisso")
+        with QSignalBlocker(self.all_day):
+            self.all_day.setChecked(not entry["time"])
+        self.time_edit.setEnabled(bool(entry["time"]))
+        self.time_field.setEnabled(bool(entry["time"]))
+        self.fade_time_field(bool(entry["time"]))
+        if entry["time"]:
+            self.time_edit.setTime(QTime.fromString(entry["time"], "HH:mm"))
+        self.add_button.setText("Salvar")
+        self.add_button.setEnabled(True)
+        self.place_field()
+        self.new_entry.setFocus()
+        self.new_entry.end(False)
+        self.update()
+
+    def all_day_toggled(self, checked):
+        self.time_edit.setEnabled(not checked)
+        self.time_field.setEnabled(not checked)
+        self.fade_time_field(not checked)
+        self.new_entry.setFocus()
+
+    def add_entry(self):
+        time_text, title = parse_appointment(self.new_entry.text())
+        if not title:
+            return
+        if not time_text and not self.all_day.isChecked():
+            time_text = self.time_edit.time().toString("HH:mm")
+        if self.all_day.isChecked():
+            time_text = ""
+        self.new_entry.clear()
+        self.add_button.setEnabled(False)
+        if self.editing_id is not None:
+            entry_id, repeat = self.editing_id, self.repeat
+            # Numa repetição, salvar sem trocar de dia mantém o início da série.
+            day = self.selected.toString(Qt.ISODate)
+            start = QDate.fromString(self.editing_start, Qt.ISODate) if day == self.editing_day else self.selected
+            self.set_composing(False)
+            self.agenda.update(entry_id, start, time_text, title, repeat)
+            self.setFocus()
+            return
+        self.agenda.add(self.selected, time_text, title, self.repeat)
+        self.new_entry.setFocus()  # pronto para o próximo
+
+    def maybe_stop_composing(self):
+        focus = QApplication.focusWidget()
+        if focus not in (self.new_entry, self.time_edit) and not self.new_entry.text().strip():
+            self.set_composing(False)
+
+    def eventFilter(self, watched, event):
+        if hasattr(self, "add_button") and watched in (self.new_entry, self.time_edit):
+            kind = event.type()
+            if kind == QEvent.FocusIn and watched is self.new_entry:
+                self.set_composing(True)
+            elif kind == QEvent.FocusOut:
+                QTimer.singleShot(0, self, self.maybe_stop_composing)
+            elif kind == QEvent.KeyPress and event.key() == Qt.Key_Escape and self.composing:
+                self.new_entry.clear()
+                self.set_composing(False)
+                self.setFocus()
+                return True
+            elif kind == QEvent.KeyPress and watched is self.time_edit and event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.add_entry()
+                return True
+        return super().eventFilter(watched, event)
+
+    def agenda_changed(self):
+        self.entry_hover = None
+        self.place_field()
+        self.resize_to_content()
+        self.update()
+
+    def selection_changed(self):
+        self.entry_hover = None
+        self.place_field()
+        self.resize_to_content()
 
     def reset(self, *, animate=True):
         self.today = QDate.currentDate()
         self.selected = self.today
+        if hasattr(self, "entry_field"):
+            self.selection_changed()
         month = QDate(self.today.year(), self.today.month(), 1)
         if animate:
             self.set_month(month)
@@ -9567,11 +10734,11 @@ class CalendarPopup(ControlGlassPopup):
         self.update()
 
     def desired_height(self):
-        return self.grid_top + 6 * self.max_cell + 71
+        return self.grid_top + 6 * self.max_cell + 71 + self.footer_extra()
 
     def cell_size(self):
         return max(1, min(self.max_cell, (self.width() - 2 * self.padding) // 7,
-                          (self.height() - self.grid_top - 67) // 6))
+                          (self.height() - self.grid_top - 67 - self.footer_extra()) // 6))
 
     def first_cell(self, month=None):
         month = self.month if month is None else month
@@ -9587,6 +10754,7 @@ class CalendarPopup(ControlGlassPopup):
         right = self.width() - self.padding
         for index, button in enumerate(self.navigation):
             button.move(right - 86 + index * 30, 14)
+        self.place_field()
         super().resizeEvent(event)
 
     def paintEvent(self, event):
@@ -9638,6 +10806,7 @@ class CalendarPopup(ControlGlassPopup):
         first = self.first_cell(month)
         normal = self.calendar_font(13, QFont.Medium)
         bold = self.calendar_font(13, QFont.Bold)
+        busy = self.agenda.busy_dates(first)
         for index in range(42):
             date = first.addDays(index)
             rect = self.cell_rect(index)
@@ -9670,6 +10839,11 @@ class CalendarPopup(ControlGlassPopup):
             width = status_number_width(painter.fontMetrics(), number)
             paint_status_number(painter, QRectF(rect.center().x() - width / 2, rect.top(),
                                                  width, rect.height()), number)
+            if date.toString(Qt.ISODate) in busy:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(Qt.white if today else
+                                 self.secondary if date.month() == month.month() else self.adjacent_ink)
+                painter.drawEllipse(QPointF(rect.center().x(), rect.bottom() - 6.5), 1.7, 1.7)
         painter.restore()
 
     def paint_footer(self, painter):
@@ -9688,6 +10862,106 @@ class CalendarPopup(ControlGlassPopup):
         text = self.locale.toString(self.selected, "dddd, d 'de' MMMM 'de' yyyy").capitalize()
         text = painter.fontMetrics().elidedText(text, Qt.ElideRight, max(0, width))
         painter.drawText(QRectF(self.padding, top + 25, width, 20), Qt.AlignLeft | Qt.AlignVCenter, text)
+        self.paint_entries(painter)
+
+    def paint_entries(self, painter):
+        entries = self.day_entries()
+        time_font = self.calendar_font(12, QFont.DemiBold)
+        title_font = self.calendar_font(13, QFont.Medium)
+        time_width = 64
+        for index, entry in enumerate(entries[:self.max_entries]):
+            rect = self.entry_rect(index)
+            hovered = index == self.entry_hover
+            painter.setOpacity(self.removing_opacity if entry["id"] == self.removing_id else 1.0)
+            done = entry["done"] == entry["date"]
+            if entry["id"] in (self.editing_id, self.focus_id):
+                editing = QColor(CONTROL_ACCENT)
+                editing.setAlpha(46)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(editing)
+                painter.drawRoundedRect(rect.adjusted(-6, 0, 6, 0), 7, 7)
+            elif hovered:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.highlight)
+                painter.drawRoundedRect(rect.adjusted(-6, 0, 6, 0), 7, 7)
+            painter.setFont(time_font)
+            painter.setPen(self.day_ink if entry["time"] else self.secondary)
+            label = entry["time"] or "Dia todo"
+            # Adiado pelo aviso: a linha mostra o novo horário, marcada como adiada.
+            snooze = QDateTime.fromString(entry.get("snooze", ""), Qt.ISODate)
+            snoozed = not done and snooze.isValid() and snooze.date().toString(Qt.ISODate) == entry["date"]
+            if snoozed:
+                label = snooze.toString("HH:mm")
+            if entry["time"]:
+                paint_status_number(painter, QRectF(rect.left(), rect.top(), time_width, rect.height()), label)
+            else:
+                painter.drawText(QRectF(rect.left(), rect.top(), time_width, rect.height()),
+                                 Qt.AlignLeft | Qt.AlignVCenter, label)
+            painter.setFont(title_font)
+            painter.setPen(self.secondary if done else self.day_ink)
+            if done:
+                struck = QFont(title_font)
+                struck.setStrikeOut(True)
+                painter.setFont(struck)
+            badge = "adiado" if snoozed else ""
+            badge_font = self.calendar_font(11, QFont.Medium)
+            badge_width = QFontMetrics(badge_font).horizontalAdvance(badge) + 8 if badge else 0
+            available = int(rect.width() - time_width - (48 if hovered else 0) - (20 if entry["repeat"] else 0)
+                            - badge_width)
+            title = painter.fontMetrics().elidedText(entry["title"], Qt.ElideRight, max(0, available))
+            painter.drawText(QRectF(rect.left() + time_width, rect.top(), available, rect.height()),
+                             Qt.AlignLeft | Qt.AlignVCenter, title)
+            title_end = rect.left() + time_width + painter.fontMetrics().horizontalAdvance(title)
+            if badge:
+                painter.save()
+                painter.setFont(badge_font)
+                painter.setPen(self.secondary)
+                painter.drawText(QRectF(title_end + 7, rect.top(), badge_width, rect.height()),
+                                 Qt.AlignLeft | Qt.AlignVCenter, badge)
+                painter.restore()
+                title_end += badge_width
+            if entry["repeat"]:
+                glyph = QColor(self.secondary)
+                glyph.setAlpha(184)
+                painter.setPen(glyph)
+                glyph_left = title_end + 7
+                painter.drawText(QRectF(glyph_left, rect.top(), 14, rect.height()), Qt.AlignLeft | Qt.AlignVCenter, "↻")
+            if hovered:
+                self.paint_row_actions(painter, index)
+        painter.setOpacity(1.0)
+        if len(entries) > self.max_entries:
+            rect = self.entry_rect(self.max_entries)
+            painter.setFont(self.calendar_font(12, QFont.Medium))
+            painter.setPen(self.secondary)
+            extra = len(entries) - self.max_entries
+            painter.drawText(rect.adjusted(time_width, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                             f"e mais {extra} compromisso{'s' if extra > 1 else ''}")
+
+    def paint_row_actions(self, painter, index):
+        """Editar (lápis) e Excluir (×) aparecem à direita da linha sob o cursor."""
+        for rect, kind in ((self.edit_rect(index), "edit"), (self.remove_rect(index), "remove")):
+            if rect.contains(self.mapFromGlobal(QCursor.pos()).toPointF()):
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.highlight)
+                painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
+            painter.setPen(QPen(self.secondary, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            center = rect.center()
+            if kind == "remove":
+                size = 3.6
+                painter.drawLine(center + QPointF(-size, -size), center + QPointF(size, size))
+                painter.drawLine(center + QPointF(-size, size), center + QPointF(size, -size))
+            else:
+                tip = center + QPointF(-4.2, 4.2)
+                painter.drawLine(tip, center + QPointF(3.2, -3.2))
+                painter.drawLine(center + QPointF(1.8, -4.6), center + QPointF(4.6, -1.8))
+                painter.drawLine(tip, tip + QPointF(2.6, 0))
+
+    def entry_at(self, point):
+        for index in range(min(len(self.day_entries()), self.max_entries)):
+            if self.entry_rect(index).adjusted(-6, 0, 6, 0).contains(point):
+                return index
+        return None
 
     def hit(self, point):
         for index in range(42):
@@ -9697,19 +10971,30 @@ class CalendarPopup(ControlGlassPopup):
 
     def mouseMoveEvent(self, event):
         hover = self.hit(event.position())
-        if hover != self.hover:
+        entry = self.entry_at(event.position())
+        if hover != self.hover or entry != self.entry_hover or entry is not None:
             self.hover = hover
-            self.setCursor(Qt.PointingHandCursor if hover is not None else Qt.ArrowCursor)
+            self.entry_hover = entry
             self.update()
+        self.setCursor(Qt.PointingHandCursor if hover is not None or entry is not None else Qt.ArrowCursor)
 
     def leaveEvent(self, event):
         self.hover = None
+        self.entry_hover = None
         self.update()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         if not self.rect().contains(event.position().toPoint()):
             return super().mousePressEvent(event)
+        entry = self.entry_at(event.position())
+        if entry is not None:
+            item = self.day_entries()[entry]
+            if self.remove_rect(entry).contains(event.position()):
+                self.remove_entry(item)
+            elif item["id"] != self.removing_id:
+                self.start_edit(item)
+            return
         target = self.hit(event.position())
         if target is not None:
             self.selected = self.first_cell().addDays(target)
@@ -9717,6 +11002,7 @@ class CalendarPopup(ControlGlassPopup):
                 self.set_month(self.selected.addDays(1 - self.selected.day()))
             else:
                 self.update()
+            self.selection_changed()
 
     def wheelEvent(self, event):
         self.shift_month(-1 if event.angleDelta().y() > 0 else 1)
@@ -9744,9 +11030,202 @@ class CalendarPopup(ControlGlassPopup):
         self.open_at(center + self.panel_width // 2)
         self.setFocus()
 
+    def open_on(self, date, anchor, entry_id=None):
+        if not self.isVisible() or self.closing:
+            self.toggle(anchor)
+        self.focus_id = entry_id
+        self.selected = date
+        self.set_month(QDate(date.year(), date.month(), 1))
+        self.selection_changed()
+        self.update()
+
     def hideEvent(self, event):
         self.month_motion.stop()
         self.previous_month = None
+        self.focus_id = None
+        if self.removing_id is not None:
+            self.remove_motion.stop()
+            self.finish_remove()
+        if self.composing:
+            self.new_entry.clear()
+            self.set_composing(False)
+        super().hideEvent(event)
+
+
+class AppointmentNotice(ControlGlassPopup):
+    """Aviso de compromisso no vidro do calendário: desce da barra superior, sob o
+    relógio, sem roubar o foco. Clicar abre o dia no calendário; Concluir tira o
+    compromisso da barra e Adiar faz o aviso voltar em 10 minutos."""
+    panel_width = 320
+    opening_scale = 1.0
+    opening_shift = 8
+    snooze_secs = 600
+    padding = 20
+    visible_ms = 20000
+
+    def __init__(self, bar):
+        super().__init__(bar, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setWindowTitle("Compromisso — Pingo Dock")
+        self.setAccessibleName("Aviso de compromisso")
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.locale = QLocale("pt_BR")
+        self.entry = None
+        self.close_hover = False
+        self.hover_action = None
+        self.dismiss_timer = QTimer(self, singleShot=True, interval=self.visible_ms, timeout=self.close)
+        self.apply_surface(bar.effective_surface())
+
+    def apply_surface(self, surface):
+        super().apply_surface(surface)
+        self.accent = QColor("#b52d27") if surface_uses_dark_ink(surface) else CalendarPopup.accent
+
+    def desired_height(self):
+        return 138
+
+    def show_entry(self, entry, remaining=0):
+        self.entry = entry
+        late = -remaining // 60
+        self.label = "AGORA" if late < 1 else f"HÁ {late} MIN"
+        self.close_hover = False
+        self.hover_action = None
+        self.setToolTip(f"{entry['time']} · {entry['title']} · Clique para abrir no calendário")
+        self.bar.apply_popup_surface(self)
+        clock = self.bar.clock
+        center = clock.mapToGlobal(QPoint(clock.width() // 2, 0)).x()
+        self.open_at(center + self.panel_width // 2)
+        self.dismiss_timer.start(self.visible_ms)
+        self.update()
+
+    def close_rect(self):
+        glass = self.glass_rect()
+        return QRectF(glass.right() - 36, glass.top() + 12, 24, 24)
+
+    def action_rects(self):
+        glass = self.glass_rect()
+        left, top = glass.left() + self.padding, glass.top() + 90
+        done = QRectF(left, top, 86, 28)
+        return {"done": done, "snooze": QRectF(done.right() + 8, top, 104, 28)}
+
+    def paint_icon(self, painter, rect):
+        painter.setPen(QPen(self.accent, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        body = rect.adjusted(0.5, 2, -0.5, -0.5)
+        painter.drawRoundedRect(body, 2.4, 2.4)
+        painter.drawLine(QPointF(body.left(), body.top() + 3.6), QPointF(body.right(), body.top() + 3.6))
+        for x in (body.left() + 3, body.right() - 3):
+            painter.drawLine(QPointF(x, rect.top()), QPointF(x, body.top() + 1.4))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.entry is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        glass = self.glass_rect()
+        left = glass.left() + self.padding
+        width = glass.width() - 2 * self.padding - 28
+        caption = QFont(self.font())
+        caption.setPixelSize(10)
+        caption.setWeight(QFont.Bold)
+        caption.setLetterSpacing(QFont.AbsoluteSpacing, 0.4)
+        painter.setFont(caption)
+        self.paint_icon(painter, QRectF(left, glass.top() + 16, 11, 12))
+        painter.setPen(self.accent)
+        label = getattr(self, "label", "AGORA")
+        painter.drawText(QRectF(left + 17, glass.top() + 14, width, 16), Qt.AlignLeft | Qt.AlignVCenter, label)
+        label_width = painter.fontMetrics().horizontalAdvance(label) + 17
+        painter.setPen(self.secondary)
+        painter.drawText(QRectF(left + label_width + 4, glass.top() + 14, 8, 16), Qt.AlignCenter, "·")
+        label_width += 8
+        time_font = QFont(self.font())
+        time_font.setPixelSize(11)
+        time_font.setWeight(QFont.DemiBold)
+        painter.setFont(time_font)
+        painter.setPen(self.secondary)
+        when = QRectF(left + label_width + 8, glass.top() + 14, 80, 16)
+        if self.entry["time"]:
+            paint_status_number(painter, when, self.entry["time"])
+        else:
+            painter.drawText(when, Qt.AlignLeft | Qt.AlignVCenter, "Dia todo")
+        title = QFont(self.font())
+        title.setPixelSize(15)
+        title.setWeight(QFont.DemiBold)
+        painter.setFont(title)
+        painter.setPen(self.ink)
+        text = painter.fontMetrics().elidedText(self.entry["title"], Qt.ElideRight, max(0, int(width)))
+        painter.drawText(QRectF(left, glass.top() + 32, width, 24), Qt.AlignLeft | Qt.AlignVCenter, text)
+        detail = QFont(self.font())
+        detail.setPixelSize(12)
+        detail.setWeight(QFont.Medium)
+        painter.setFont(detail)
+        painter.setPen(self.secondary)
+        date = QDate.fromString(self.entry["date"], Qt.ISODate)
+        painter.drawText(QRectF(left, glass.top() + 57, width + 28, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                         self.locale.toString(date, "dddd, d 'de' MMMM").capitalize())
+        action_font = QFont(self.font())
+        action_font.setPixelSize(12)
+        action_font.setWeight(QFont.DemiBold)
+        painter.setFont(action_font)
+        for key, rect in self.action_rects().items():
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.highlight if key == self.hover_action else self.neutral)
+            painter.drawRoundedRect(rect, 9, 9)
+            painter.setPen(self.ink)
+            painter.drawText(rect, Qt.AlignCenter, "Concluir" if key == "done" else "Adiar 10 min")
+        close = self.close_rect()
+        if self.close_hover:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.highlight)
+            painter.drawEllipse(close)
+        painter.setPen(QPen(self.secondary, 1.4, Qt.SolidLine, Qt.RoundCap))
+        center, size = close.center(), 3.8
+        painter.drawLine(center + QPointF(-size, -size), center + QPointF(size, size))
+        painter.drawLine(center + QPointF(-size, size), center + QPointF(size, -size))
+
+    def action_at(self, point):
+        return next((key for key, rect in self.action_rects().items() if rect.contains(point)), None)
+
+    def mouseMoveEvent(self, event):
+        hover = self.close_rect().contains(event.position())
+        action = self.action_at(event.position())
+        if (hover, action) != (self.close_hover, self.hover_action):
+            self.close_hover, self.hover_action = hover, action
+            self.update()
+
+    def enterEvent(self, event):
+        self.dismiss_timer.stop()  # lendo: não some por baixo do cursor
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.close_hover = False
+        self.hover_action = None
+        self.update()
+        if self.isVisible() and not self.closing:
+            self.dismiss_timer.start(5000)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return super().mousePressEvent(event)
+        entry = self.entry
+        action = self.action_at(event.position())
+        self.dismiss_timer.stop()
+        self.close()
+        if entry is None or self.close_rect().contains(event.position()):
+            return
+        if action == "done":
+            self.bar.agenda.complete(entry["id"], entry["date"])
+        elif action == "snooze":
+            when = QDateTime.currentDateTime().addSecs(self.snooze_secs)
+            self.bar.agenda.snooze(entry["id"], QDateTime(when.date(), QTime(when.time().hour(), when.time().minute())))
+            log(f"aviso de compromisso das {entry['time']} adiado para {when.toString('HH:mm')}")
+        else:
+            self.bar.calendar.open_on(QDate.fromString(entry["date"], Qt.ISODate), self.bar.clock, entry["id"])
+
+    def hideEvent(self, event):
+        self.dismiss_timer.stop()
         super().hideEvent(event)
 
 
@@ -9762,7 +11241,8 @@ class NotesField(QWidget):
         self.motion.setEasingCurve(QEasingCurve.OutCubic)
         self.motion.valueChanged.connect(self.set_focus_progress)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(*((2, 1, 8, 1) if isinstance(editor, QLineEdit) else (10, 7, 10, 7)))
+        layout.setContentsMargins(*((2, 1, 8, 1) if isinstance(editor, (QLineEdit, QAbstractSpinBox))
+                                    else (10, 7, 10, 7)))
         layout.addWidget(editor)
         editor.installEventFilter(self)
         self.setFocusProxy(editor)
@@ -9900,6 +11380,8 @@ class NotesPopup(ControlGlassPopup):
             "notes": self.notes.toPlainText(),
         }
         try:
+            if DATA_WRITES_LOCKED:
+                return
             NOTES_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         except OSError as error:
             self.save_failed = True
@@ -11101,9 +12583,12 @@ class TopBar(QWidget):
         indicators.addStretch()
         layout.addLayout(indicators, 0, 0)
         self.clock = TopBarClock()
+        self.agenda = Agenda(self)
+        self.agenda.changed.connect(self.refresh_clock_context)
+        self.appointment_notice = None
         self.calendar = CalendarPopup(self)
         self.calendar.installEventFilter(self)
-        self.clock.clicked.connect(lambda: self.calendar.toggle(self.clock))
+        self.clock.clicked.connect(self.clock_clicked)
         layout.addWidget(self.clock, 0, 1, Qt.AlignCenter)
         self.tray = TopStatusButton()
         self.tray.setAccessibleName("Ícones em segundo plano")
@@ -11463,6 +12948,7 @@ class TopBar(QWidget):
         if hasattr(self, "background_tray") and bytes(event_type.data()) == b"windows_generic_MSG":
             msg = wintypes.MSG.from_address(int(message))
             if self.explorer_restart and msg.message == self.explorer_restart:
+                log("Explorer reiniciado: reconectando bandeja e área de trabalho")
                 host = self.background_tray.host
                 if host:
                     host.ensure_receiver()
@@ -11631,14 +13117,16 @@ class TopBar(QWidget):
         elif self.surface == "white":
             fill = QColor(255, 255, 255)
         elif self.surface in ("glass", "dock"):
-            fill = QColor(247, 249, 252, 222) if light else QColor(24, 24, 26, 184)
+            # Vidro escuro denso o bastante para ler sobre papéis de parede claros
+            # (céu, neve); o desfoque por trás continua visível nas bordas do texto.
+            fill = QColor(247, 249, 252, 222) if light else QColor(20, 20, 24, 206)
         else:
             # Preserve the hit area of the transparent bar.
             fill = QColor(0, 0, 0, 1)
         painter.fillRect(event.rect(), fill)
         if self.surface != "transparent":
             painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            rim = QColor(30, 43, 56, 28) if light else QColor(255, 255, 255, 26)
+            rim = QColor(30, 43, 56, 28) if light else QColor(255, 255, 255, 31)
             painter.fillRect(QRectF(0, self.height() - 1, self.width(), 1), rim)
 
     def contextMenuEvent(self, event):
@@ -11677,17 +13165,91 @@ class TopBar(QWidget):
         self.refresh_clock_context()
 
     def refresh_clock_context(self, *_args):
-        if self.clock_context != "tasks":
-            self.clock.set_context(None, 0)
-            return
         margins = self.layout().contentsMargins()
         sides = max(self.indicators.minimumSize().width(), self.right_controls.minimumSize().width())
         available = self.width() - margins.left() - margins.right() - sides * 2 - self.clock.base_width() - 14
+        pill = self.appointment_pill()
+        if pill is not None:
+            width = self.clock_pill_width(pill)
+            if width > available:
+                # Pouco espaço: fica só o horário do compromisso.
+                pill = (pill[3], pill[1], pill[2], pill[3])
+                width = self.clock_pill_width(pill)
+            if width <= available:
+                self.clock.set_appointment(pill[:3], width)
+            else:
+                self.clock.set_appointment(None, 0)
+        else:
+            self.clock.set_appointment(None, 0)
         width = round(106 * self.status_scale)
-        if available < width:
+        if self.clock_context != "tasks" or available < width:
             self.clock.set_context(None, 0)
         else:
             self.clock.set_context(self.notes_button.pending, width)
+
+    def clock_clicked(self):
+        """Com um compromisso na pílula, o calendário abre no dia dele, com a linha
+        destacada; sem compromisso, o relógio só abre e fecha o calendário."""
+        if self.calendar.isVisible() and not self.calendar.closing:
+            self.calendar.close()
+            return
+        entry = None
+        if self.clock.appointment and self.clock.appointment_width:
+            entry, _remaining = self.agenda.upcoming(QDateTime.currentDateTime())
+        if entry is None:
+            self.calendar.toggle(self.clock)
+        else:
+            self.calendar.open_on(QDate.fromString(entry["date"], Qt.ISODate), self.clock, entry["id"])
+
+    def check_appointment_notice(self, now):
+        """Roda a cada segundo no relógio: uma falha no aviso não pode parar o relógio."""
+        try:
+            self.show_due_appointments(now)
+        except Exception:
+            log_failure("aviso de compromisso")
+
+    def show_due_appointments(self, now):
+        agenda = getattr(self, "agenda", None)
+        if agenda is None:
+            return
+        for entry, remaining in agenda.due(now):
+            agenda.mark_notified(entry["id"], entry["date"])
+            state = notification_state()
+            if state in (3, 4):  # jogo em tela cheia (D3D) ou modo de apresentação
+                log(f"aviso de compromisso das {entry['time']} suprimido (Windows em tela cheia/apresentação)")
+                continue
+            if self.calendar.isVisible():
+                self.calendar.close()  # o aviso abre no mesmo lugar
+            if self.appointment_notice is None:
+                self.appointment_notice = AppointmentNotice(self)
+            self.appointment_notice.show_entry(entry, remaining)
+            # Em Não incomodar / horário silencioso o aviso aparece, mas sem som.
+            if state in (0, 5):
+                play_notification_sound()
+            log(f"aviso de compromisso das {entry['time']} mostrado (estado de notificação {state})")
+
+    def appointment_pill(self):
+        agenda = getattr(self, "agenda", None)
+        if agenda is None:
+            return None
+        entry, remaining = agenda.upcoming(QDateTime.currentDateTime())
+        if entry is None:
+            return None
+        when = f"em {math.ceil(remaining / 60)} min" if remaining > 0 else "agora"
+        # "now" (vermelho) na hora; "soon" (amarelo) nos últimos 5 minutos.
+        urgent = "now" if remaining <= 0 else "soon" if remaining <= APPOINTMENT_URGENT_SECS else ""
+        description = f"Compromisso às {entry['time']}: {entry['title']}"
+        return f"{when} · {entry['title']}", description, urgent, entry["time"]
+
+    def clock_pill_width(self, pill):
+        scale = self.status_scale
+        font = self.clock.fonts()[0]
+        font.setPixelSize(round(10 * scale))
+        metrics = QFontMetrics(font)
+        when, separator, title = pill[0].partition(" · ")
+        text = status_number_width(metrics, when) + metrics.horizontalAdvance(separator + title)
+        dot = round(10 * scale)
+        return min(round(200 * scale), round(8 * scale) + round(16 * scale) + dot + text + 2)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -11702,6 +13264,7 @@ class TopBar(QWidget):
         if self.surface_blur is not None and self.surface_blur.isVisible():
             self.surface_blur.stay_below(int(self.winId()))
         now = QDateTime.currentDateTime()
+        self.check_appointment_notice(now)
         self.clock.set_datetime(self.locale.toString(now, "ddd d 'de' MMM"),
                                 self.locale.toString(now, "HH:mm"))
         self.refresh_clock_context()
@@ -12113,8 +13676,10 @@ def main() -> None:
         if user32.GetShellWindow() or explorer_taskbar():
             sys.exit("O protótipo precisa de uma sessão de teste sem o shell do Explorer. "
                      "Use --preview para validar somente a interface.")
+    wait_for_previous_instance()
     if already_running():
         return
+    install_crash_logging()
     if not (DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE):
         migrate_from_macdock()
     app = QApplication(sys.argv)

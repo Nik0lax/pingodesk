@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import threading
+import traceback
 import uuid
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -14,6 +15,11 @@ shell = C.WinDLL("shell32")
 ole = C.OleDLL("ole32")
 HOOK = C.WINFUNCTYPE(W.LPARAM, C.c_int, W.WPARAM, W.LPARAM)
 UINT_PTR = C.c_size_t
+
+
+def report_failure(where: str, error: BaseException) -> None:
+    """Substituído pelo Pingo Dock (log_failure); sozinho, escreve no stderr."""
+    traceback.print_exception(error)
 
 
 def bind(library, name, result, *args):
@@ -208,7 +214,17 @@ class DesktopMouseHook(QObject):
             user.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
         self.thread.join(timeout=0.5)
 
-    def handle(self, code, message, data):
+    def handle(self, code: int, message: int, data: int) -> int:
+        """Um erro aqui não pode prender o clique direito: registra e repassa."""
+        try:
+            result = self.process(code, message, data)
+        except Exception as error:
+            self.pressed = None
+            report_failure("menu da área de trabalho", error)
+            result = None
+        return result if result is not None else user.CallNextHookEx(self.hook, code, message, data)
+
+    def process(self, code: int, message: int, data: int) -> int | None:
         if code >= 0 and message in (0x0204, 0x0205):
             event = MouseEvent.from_address(data)
             if not event.flags & 1:
@@ -228,7 +244,7 @@ class DesktopMouseHook(QObject):
                             and desktop_window(point) == target and self.probe.empty(target[1], point)):
                         self.requested.emit((*target, point.x, point.y))
                     return 1
-        return user.CallNextHookEx(self.hook, code, message, data)
+        return None
 
 
 def open_native_menu(view, icons, x, y):

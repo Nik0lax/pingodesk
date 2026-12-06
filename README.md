@@ -20,6 +20,16 @@
 
 O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
+## Novidades da versão 1.4.14
+
+- **Agenda de compromissos.** Marque compromissos no calendário da barra superior, com horário ou dia todo, e repetição diária, em dias úteis, semanal ou mensal. Clique num compromisso para editar ou use ✎ e ×.
+- **Pílula e aviso.** Perto do horário, a pílula ao lado do relógio mostra quanto falta (ponto amarelo nos últimos 5 minutos, vermelho na hora). Na hora, um aviso no vidro do calendário desce da barra com **Concluir** e **Adiar 10 min**. Clicar na pílula abre o dia do compromisso.
+- **Perfis rápidos.** Em **Configurações → Aparência**, escolha Equilibrado, Foco ou Leve com um clique, com **Desfazer**.
+- **Backup.** Em **Configurações → Geral**, exporte e importe as configurações, a agenda e as notas, ou restaure os padrões. Antes de importar ou restaurar, uma cópia fica na pasta `backups`.
+- **Busca com ações.** A busca do Iniciar também encontra ações: Configurações, Papel de parede, Novo compromisso, Notas, Documentos, Downloads e mais. Esc limpa a busca antes de fechar.
+- **Barra mais legível.** O vidro escuro ficou mais denso e o texto ganhou sombra para ler melhor sobre papéis de parede claros. Rodapé do Iniciar mais limpo.
+- **Estabilidade.** Erros passam a ser registrados no log (com `crash.log` para falhas nativas), e os atalhos de teclado e mouse nunca ficam presos por um erro. O ChatGPT não confunde mais uma aba do Brave com o próprio app.
+
 ## Novidades da versão 1.4.13
 
 - **Central de Controle.** O ícone de ajustes na barra superior reúne Wi-Fi, Bluetooth, Não incomodar, Luz noturna, brilho, volume, teclado e plano de energia num só painel. A **Luz noturna** liga e desliga com um clique, sem abrir as Configurações do Windows.
@@ -182,7 +192,7 @@ Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock 
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.13.exe /VERYSILENT /MERGETASKS="startup"
+PingoDock-Setup-1.4.14.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.

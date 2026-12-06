@@ -79,9 +79,11 @@ Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdate
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#AppExe}"; Flags: runhidden; RunOnceId: "StopPingoDock"
 
 [UninstallDelete]
-; As configurações (%APPDATA%\PingoDock\config.json) ficam, para uma reinstalação
-; manter seus apps; só o registro de diagnóstico é apagado.
+; As configurações, a agenda, as notas e a pasta backups (%APPDATA%\PingoDock)
+; ficam, para uma reinstalação manter tudo; só os registros de diagnóstico saem.
 Type: files; Name: "{userappdata}\{#AppName}\dock.log"
+Type: files; Name: "{userappdata}\{#AppName}\dock.log.1"
+Type: files; Name: "{userappdata}\{#AppName}\crash.log"
 
 [Code]
 function IsUpdate: Boolean;
