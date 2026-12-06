@@ -18,7 +18,14 @@
 
 ![Pingo Desk 1.4 em execução, com a barra superior, o Dock e o guia de boas-vindas](docs/print-desktop-14.png)
 
-O **Pingo Desk 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
+O **Pingo Desk 1.5** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
+
+## Novidades da versão 1.5.0
+
+- **Pingo Dock agora é Pingo Desk**, com logo nova no instalador, no ícone e no Gerenciador de Tarefas.
+- **Atualização sem perder nada:** configurações, agenda, notas, backups e "Iniciar com o Windows" do Pingo Dock são trazidos automaticamente.
+- **Identidade própria no Windows:** nome, descrição e versão nos detalhes do arquivo, inclusive no auxiliar da barra de tarefas.
+- **Menos memória** depois de usar a animação das janelas, o menu da área de trabalho e as Configurações.
 
 ## Novidades da versão 1.4.14
 
