@@ -44,9 +44,9 @@ $session = (Get-Process -Id $PID).SessionId
 $collected = for ($i = 0; $i -lt $Amostras; $i++) {
     $native = [PingoShellProbe]::ByClass('Shell_TrayWnd')
     $explorerShell = [PingoShellProbe]::GetShellWindow() -ne [IntPtr]::Zero -or $native -ne [IntPtr]::Zero
-    $prototype = Get-WindowPid 'Pingo Dock Shell'
-    $dock = Get-WindowPid 'Pingo Dock'
-    $dev = Get-WindowPid 'Pingo Dock Dev'
+    $prototype = Get-WindowPid 'Pingo Desk Shell'
+    $dock = Get-WindowPid 'Pingo Desk'
+    $dev = Get-WindowPid 'Pingo Desk Dev'
     $explorerIds = @(Get-Process explorer -ErrorAction SilentlyContinue |
         Where-Object SessionId -eq $session | Select-Object -ExpandProperty Id)
     $valid = switch ($Cenario) {
@@ -57,7 +57,7 @@ $collected = for ($i = 0; $i -lt $Amostras; $i++) {
     }
     if (-not $valid) { throw "O estado da sessão não corresponde ao cenário $Cenario." }
 
-    $ids = @($prototype, $dock, $dev) + @(Get-Process PingoDockTaskbar -ErrorAction SilentlyContinue |
+    $ids = @($prototype, $dock, $dev) + @(Get-Process PingoDeskTaskbar -ErrorAction SilentlyContinue |
         Where-Object SessionId -eq $session | Select-Object -ExpandProperty Id)
     if ($dev) {
         $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$dev"

@@ -1,4 +1,4 @@
-"""Backup das configurações do Pingo Dock: exportar, importar e restaurar padrões.
+"""Backup das configurações do Pingo Desk: exportar, importar e restaurar padrões.
 
 O arquivo exportado é um JSON com a configuração, a agenda e as notas. Antes de
 qualquer importação ou restauração, os arquivos atuais são copiados para
@@ -16,7 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-BACKUP_APP = "PingoDock"
+BACKUP_APP = "PingoDesk"
+# Backups feitos antes da troca de nome (Pingo Dock) continuam válidos.
+ACCEPTED_APPS = (BACKUP_APP, "PingoDock")
 BACKUP_FORMAT = 1
 KEPT_SNAPSHOTS = 10
 
@@ -93,7 +95,7 @@ def validate_config(data: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     dock grava fora dos padrões (papel de parede, Central de Controle...) são
     mantidas como vieram."""
     if not isinstance(data, dict):
-        raise BackupError("O arquivo não contém configurações do Pingo Dock.")
+        raise BackupError("O arquivo não contém configurações do Pingo Desk.")
     wrong = sorted(key for key, default in defaults.items()
                    if key in data and not matches_default(data[key], default))
     if wrong:
@@ -111,10 +113,10 @@ def read_bundle(source: Path, defaults: dict[str, Any]) -> Bundle:
         raise BackupError(f"Não foi possível ler o arquivo: {error.strerror or error}.") from error
     except ValueError as error:
         raise BackupError("O arquivo não é um JSON válido.") from error
-    if not isinstance(content, dict) or content.get("app") != BACKUP_APP:
-        raise BackupError("Este arquivo não é um backup do Pingo Dock.")
+    if not isinstance(content, dict) or content.get("app") not in ACCEPTED_APPS:
+        raise BackupError("Este arquivo não é um backup do Pingo Desk.")
     if not isinstance(content.get("format"), int) or content["format"] > BACKUP_FORMAT:
-        raise BackupError("O backup foi feito por uma versão mais nova do Pingo Dock.")
+        raise BackupError("O backup foi feito por uma versão mais nova do Pingo Desk.")
     agenda = content.get("agenda")
     if agenda is not None and not (isinstance(agenda, list) and all(isinstance(item, dict) for item in agenda)):
         raise BackupError("A agenda do arquivo está corrompida.")

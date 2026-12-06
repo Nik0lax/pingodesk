@@ -201,6 +201,15 @@ class _SnapshotJob(QObject):
         self.done.emit(result)
 
 
+def _no_release() -> None:
+    return None
+
+
+# O Pingo Desk troca por uma função que devolve ao Windows a memória ociosa
+# depois da animação (o working set cresce com a captura de tela da janela).
+release_memory: Callable[[], None] = _no_release
+
+
 class GenieOverlay(QWidget):
     """Camada transparente para cliques que desenha a janela deformada sobre a tela."""
     finished = Signal()
@@ -211,7 +220,7 @@ class GenieOverlay(QWidget):
                          | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setWindowTitle("Animação de janela — Pingo Dock")
+        self.setWindowTitle("Animação de janela — Pingo Desk")
         self.setScreen(screen)
         self.setGeometry(bounds.toAlignedRect())
         self.origin = QPointF(self.geometry().topLeft())
@@ -288,6 +297,9 @@ class GenieOverlay(QWidget):
         self.motion.stop()
         self.safety.stop()
         self.hide()
+        # A captura da janela e a camada da animação ocupam vários MB: soltam já,
+        # sem esperar o deleteLater.
+        self.image = self.layer = self.cover = None
         self.finished.emit()
         self.deleteLater()
 
@@ -404,6 +416,7 @@ class WindowGenie(QObject):
         return overlay
 
     def _overlay_finished(self, token: int) -> None:
+        release_memory()
         if token == self.token:
             self.overlay = None
             self._restore_transitions()

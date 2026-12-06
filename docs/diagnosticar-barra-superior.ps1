@@ -68,8 +68,8 @@ $watch = [Diagnostics.Stopwatch]::StartNew()
 $previous = ''
 try {
     while ($watch.Elapsed.TotalSeconds -lt $Segundos) {
-        $bar = [PingoBarProbe]::ByTitle('Pingo Dock — Barra superior')
-        if ($bar -eq [IntPtr]::Zero) { $bar = [PingoBarProbe]::ByTitle('Pingo Dock Dev — Barra superior') }
+        $bar = [PingoBarProbe]::ByTitle('Pingo Desk — Barra superior')
+        if ($bar -eq [IntPtr]::Zero) { $bar = [PingoBarProbe]::ByTitle('Pingo Desk Dev — Barra superior') }
         $foreground = [PingoBarProbe]::GetForegroundWindow()
         $point = New-Object PingoBarProbe+Point
         [void][PingoBarProbe]::GetCursorPos([ref]$point)

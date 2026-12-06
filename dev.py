@@ -66,7 +66,7 @@ def main():
                     record(f"Started Dock PID {child.pid}")
                     loaded_source = source
                 previous_source = source
-                bar = taskbar.user32.FindWindowW(None, "Pingo Dock Dev — Barra superior")
+                bar = taskbar.user32.FindWindowW(None, "Pingo Desk Dev — Barra superior")
                 if child is not None and child.poll() is None and bar:
                     taskbar.hide()
                 else:

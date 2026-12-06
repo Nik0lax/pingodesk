@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-Mede o consumo de memória do Pingo Dock em um cenário e mostra a deriva ao longo da amostragem.
+Mede o consumo de memória do Pingo Desk em um cenário e mostra a deriva ao longo da amostragem.
 
 .DESCRIPTION
 Lê do próprio processo (sem depender de contadores localizados do Windows):
@@ -30,7 +30,7 @@ Segundos entre amostras. Padrão: 5.
 Segundos de espera antes da primeira amostra. Padrão: 0.
 
 .PARAMETER Processo
-Nomes dos processos medidos. Padrão: PingoDock e PingoDockTaskbar.
+Nomes dos processos medidos. Padrão: PingoDesk e PingoDeskTaskbar.
 
 .PARAMETER ProcessId
 Mede processos específicos em vez de todos com o nome. Útil no modo de
@@ -59,7 +59,7 @@ param(
     [double]$Intervalo = 5,
     [ValidateRange(0, 3600)]
     [int]$Aquecer = 0,
-    [string[]]$Processo = @('PingoDock', 'PingoDockTaskbar'),
+    [string[]]$Processo = @('PingoDesk', 'PingoDeskTaskbar'),
     [string[]]$ProcessId,
     [string]$Csv,
     [string]$CompararCom
@@ -147,18 +147,18 @@ function Get-Alvos {
 }
 
 function Show-Contexto {
-    $exe = Join-Path $env:LOCALAPPDATA 'Programs\PingoDock\PingoDock.exe'
+    $exe = Join-Path $env:LOCALAPPDATA 'Programs\PingoDesk\PingoDesk.exe'
     if (Test-Path $exe) {
         $item = Get-Item $exe
         $version = $item.VersionInfo.FileVersion
         $quando = $item.LastWriteTime.ToString('dd/MM/yyyy HH:mm')
-        Write-Host ("  Pingo Dock: {0} (build {1})" -f ($(if ($version) { $version } else { 'sem versão' })), $quando)
+        Write-Host ("  Pingo Desk: {0} (build {1})" -f ($(if ($version) { $version } else { 'sem versão' })), $quando)
     } else {
-        Write-Host '  Pingo Dock: executável instalado não encontrado (rodando da fonte?)'
+        Write-Host '  Pingo Desk: executável instalado não encontrado (rodando da fonte?)'
     }
     Write-Host ("  Windows:    {0}" -f [System.Environment]::OSVersion.Version)
 
-    $config = Join-Path $env:APPDATA 'PingoDock\config.json'
+    $config = Join-Path $env:APPDATA 'PingoDesk\config.json'
     if (-not (Test-Path $config)) {
         $config = Join-Path $PSScriptRoot '..\.venv\dev-data\config.json'
     }
@@ -174,13 +174,13 @@ function Show-Contexto {
 
 # ---------------------------------------------------------------- contexto
 Write-Host ''
-Write-Host 'Pingo Dock · medição de memória' -ForegroundColor Cyan
+Write-Host 'Pingo Desk · medição de memória' -ForegroundColor Cyan
 Show-Contexto
 
 $presentes = @(Get-Alvos)
 if (-not $presentes) {
     $alvo = if ($ProcessId) { "-ProcessId $($ProcessId -join ', ')" } else { "-Processo $($Processo -join ', ')" }
-    throw "Nenhum processo encontrado ($alvo). Abra o Pingo Dock e confira o alvo."
+    throw "Nenhum processo encontrado ($alvo). Abra o Pingo Desk e confira o alvo."
 }
 if ($presentes | Where-Object { $_.ProcessName -eq 'python' -or $_.ProcessName -eq 'pythonw' }) {
     Write-Host '  Aviso: medindo python.exe (modo de desenvolvimento), não o executável instalado.' -ForegroundColor Yellow

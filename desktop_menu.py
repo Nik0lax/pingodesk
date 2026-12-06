@@ -18,7 +18,7 @@ UINT_PTR = C.c_size_t
 
 
 def report_failure(where: str, error: BaseException) -> None:
-    """Substituído pelo Pingo Dock (log_failure); sozinho, escreve no stderr."""
+    """Substituído pelo Pingo Desk (log_failure); sozinho, escreve no stderr."""
     traceback.print_exception(error)
 
 

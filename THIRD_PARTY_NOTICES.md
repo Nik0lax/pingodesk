@@ -1,8 +1,8 @@
 # Componentes de terceiros
 
-O código do Pingo Dock está sob a licença do arquivo [LICENSE](LICENSE) (PolyForm Noncommercial 1.0.0).
-O instalador do Pingo Dock também inclui os componentes abaixo, cada um com a sua própria licença,
-que **não** é alterada pela licença do Pingo Dock.
+O código do Pingo Desk está sob a licença do arquivo [LICENSE](LICENSE) (PolyForm Noncommercial 1.0.0).
+O instalador do Pingo Desk também inclui os componentes abaixo, cada um com a sua própria licença,
+que **não** é alterada pela licença do Pingo Desk.
 
 ## Qt 6 e Qt for Python (PySide6 / Shiboken6) — versão 6.12
 

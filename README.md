@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/icone.png" width="96" alt="Ícone do Pingo Dock">
+  <img src="docs/icone.png" width="96" alt="Ícone do Pingo Desk">
 </p>
 
-<h1 align="center">Pingo Dock</h1>
+<h1 align="center">Pingo Desk</h1>
 
 <p align="center">
   Um Dock na base e uma barra de tarefas minimalista no topo do Windows.
@@ -16,9 +16,9 @@
   <a href="#desenvolvimento">Desenvolvimento</a>
 </p>
 
-![Pingo Dock 1.4 em execução, com a barra superior, o Dock e o guia de boas-vindas](docs/print-desktop-14.png)
+![Pingo Desk 1.4 em execução, com a barra superior, o Dock e o guia de boas-vindas](docs/print-desktop-14.png)
 
-O **Pingo Dock 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
+O **Pingo Desk 1.4** substitui visualmente a barra de tarefas do Windows enquanto está em execução. O Dock reúne os aplicativos fixados e abertos na base da tela. A barra superior concentra a data, a hora e os controles do sistema.
 
 ## Novidades da versão 1.4.14
 
@@ -140,7 +140,7 @@ A diferença no repouso está dentro da variação entre execuções; o que muda
 | Memória privada comprometida do Dock e do auxiliar | 61,32 MiB | **34,59 MiB** |
 | RAM física privada só do auxiliar de restauração | 21,19 MiB | **0,53 MiB** |
 
-Os números são medianas de 10 amostras coletadas a intervalos de aproximadamente um segundo, após 15 segundos de inicialização. Usei os executáveis extraídos dos dois instaladores, no mesmo Windows 10 Home (build 19045), com o mesmo perfil do Dock e o Explorer ativo. O resultado mede os processos do Pingo Dock. A economia varia com a máquina e o uso.
+Os números são medianas de 10 amostras coletadas a intervalos de aproximadamente um segundo, após 15 segundos de inicialização. Usei os executáveis extraídos dos dois instaladores, no mesmo Windows 10 Home (build 19045), com o mesmo perfil do Dock e o Explorer ativo. O resultado mede os processos do Pingo Desk. A economia varia com a máquina e o uso.
 
 ## O que mudou na versão 1.4
 
@@ -152,7 +152,7 @@ O **Iniciar** fica no começo do Dock. No fim, ficam **Explorador de Arquivos**,
 
 Quando um instalador informa o progresso, o Dock mostra uma barra abaixo do ícone e a porcentagem ao passar o mouse.
 
-![Miniaturas de duas janelas do Bloco de Notas e prévia ampliada de uma delas no Pingo Dock](docs/print-janelas-14.png)
+![Miniaturas de duas janelas do Bloco de Notas e prévia ampliada de uma delas no Pingo Desk](docs/print-janelas-14.png)
 
 ### Menu Iniciar
 
@@ -161,14 +161,14 @@ Abra pelo primeiro ícone do Dock ou pressione a **tecla Windows sozinha**. Os a
 No rodapé aparecem a conta do usuário e os atalhos para **Configurações**, **Energia** e **Menu do Windows**. Atalhos como **Win+D** e **Win+E** continuam funcionando.
 
 <p align="center">
-  <img src="docs/print-iniciar-14.png" width="410" alt="Iniciar do Pingo Dock com busca, lista alfabética, pastas e atalhos no rodapé">
+  <img src="docs/print-iniciar-14.png" width="410" alt="Iniciar do Pingo Desk com busca, lista alfabética, pastas e atalhos no rodapé">
 </p>
 
 ### Barra superior
 
 - **À esquerda**, bateria com porcentagem, Wi‑Fi, volume e Bluetooth. Clique no Wi‑Fi para ver as conexões disponíveis, no volume para ajustar o som por um controle vertical e no Bluetooth para abrir suas configurações.
 - **No centro**, dia da semana, data e hora.
-- **À direita**, a seta abre o painel de aplicativos em segundo plano do Pingo Dock. O botão ao lado mostra a área de trabalho e um segundo clique restaura as janelas.
+- **À direita**, a seta abre o painel de aplicativos em segundo plano do Pingo Desk. O botão ao lado mostra a área de trabalho e um segundo clique restaura as janelas.
 
 A barra tem quatro estilos, **Transparente**, **Preto**, **Branco** e **Vidro fosco**. O controle de volume e a bandeja acompanham o estilo escolhido. O clique direito na barra superior abre o menu de contexto nativo do Windows.
 
@@ -178,21 +178,21 @@ A barra tem quatro estilos, **Transparente**, **Preto**, **Branco** e **Vidro fo
 
 ## Instalação
 
-1. Baixe o arquivo `PingoDock-Setup-<versão>.exe` em [Releases](../../releases/latest).
-2. Execute o instalador e siga o assistente. A instalação é por usuário e oferece a opção de iniciar o Pingo Dock junto com o Windows.
-3. Abra o Pingo Dock. Na primeira execução, o guia de boas-vindas explica como fixar aplicativos, trocar de janela e usar a barra superior.
+1. Baixe o arquivo `PingoDesk-Setup-<versão>.exe` em [Releases](../../releases/latest).
+2. Execute o instalador e siga o assistente. A instalação é por usuário e oferece a opção de iniciar o Pingo Desk junto com o Windows.
+3. Abra o Pingo Desk. Na primeira execução, o guia de boas-vindas explica como fixar aplicativos, trocar de janela e usar a barra superior.
 
 O instalador é para Windows de 64 bits. Os recursos da 1.4 foram verificados no Windows 10. A integração com os painéis nativos, como a área de notificação, depende da versão do Windows.
 
-Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock e escolha **Sair do Dock**. Para desinstalar, abra **Configurações → Aplicativos → Pingo Dock**.
+Para voltar à barra de tarefas do Windows, clique com o botão direito no Dock e escolha **Sair do Dock**. Para desinstalar, abra **Configurações → Aplicativos → Pingo Desk**.
 
-> Se você já usava o **MacDock**, pode instalar o Pingo Dock por cima. O instalador migra as preferências e remove a instalação antiga.
+> Se você já usava o **MacDock**, pode instalar o Pingo Desk por cima. O instalador migra as preferências e remove a instalação antiga.
 
 <details>
 <summary>Instalação silenciosa</summary>
 
 ```powershell
-PingoDock-Setup-1.4.14.exe /VERYSILENT /MERGETASKS="startup"
+PingoDesk-Setup-1.4.14.exe /VERYSILENT /MERGETASKS="startup"
 ```
 
 Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
@@ -216,23 +216,23 @@ Use `/MERGETASKS="!startup"` para desativar a inicialização com o Windows.
 | Escolher os monitores do Dock | Abra **Configurações do Dock → Monitores → Dock** e marque as telas desejadas. |
 | Mover a barra superior | Abra **Configurações do Dock → Monitores → Barra superior** e escolha uma tela. Se ela for desconectada, a barra usa a tela principal até a reconexão. |
 | Ajustar o visual | Em **Configurações do Dock**, use **Aparência**, **Tamanho dos ícones** ou **Aparência da barra superior**. |
-| Rever o guia | Abra **Ajuda e atualizações → Como usar o Pingo Dock** no menu do Dock. |
+| Rever o guia | Abra **Ajuda e atualizações → Como usar o Pingo Desk** no menu do Dock. |
 | Buscar e abrir um app pelo teclado | Pressione **Windows**, digite, escolha com **↑/↓** e abra com **Enter**. **Esc** fecha o menu. |
 | Abrir a Central de Controle | Clique no ícone de ajustes na barra superior. Os blocos de Wi-Fi e Bluetooth abrem os menus de cada um. |
 | Usar o menu da área de trabalho | Clique com o botão direito num espaço vazio do desktop. Para o menu do Windows, use **Mais opções** ou **Shift + clique direito**. |
 | Desativar a animação das janelas | Abra **Configurações do Dock → Dock** e desligue **Animação das janelas**. |
 
 <p align="center">
-  <img src="docs/print-boas-vindas-14.png" width="490" alt="Primeiro passo do guia de boas-vindas do Pingo Dock">
+  <img src="docs/print-boas-vindas-14.png" width="490" alt="Primeiro passo do guia de boas-vindas do Pingo Desk">
 </p>
 
 O Dock amplia os ícones ao passar o mouse. Com uma janela maximizada, ele pode se recolher e reaparecer quando o cursor chega à borda inferior. O menu do Dock também permite ajustar a ampliação, o desfoque e a ocultação automática.
 
 ## Configuração e suporte
 
-O Pingo Dock guarda as preferências em `%APPDATA%\PingoDock\config.json`. O arquivo contém o atalho (`hotkey`), os itens fixados (`apps`) e o estilo da barra superior (`top_bar_style`).
+O Pingo Desk guarda as preferências em `%APPDATA%\PingoDesk\config.json`. O arquivo contém o atalho (`hotkey`), os itens fixados (`apps`) e o estilo da barra superior (`top_bar_style`).
 
-Ao relatar um problema em [Issues](../../issues), informe a versão do Pingo Dock e do Windows, descreva os passos para reproduzir e, se for relevante, anexe o `dock.log` dessa mesma pasta após revisar seu conteúdo.
+Ao relatar um problema em [Issues](../../issues), informe a versão do Pingo Desk e do Windows, descreva os passos para reproduzir e, se for relevante, anexe o `dock.log` dessa mesma pasta após revisar seu conteúdo.
 
 ## Desenvolvimento
 
@@ -243,14 +243,14 @@ O projeto usa **Python**, **PySide6** e APIs do Windows. A fonte padrão é **Po
 | Criar o ambiente e iniciar o Dock a partir do código | `iniciar_dock.bat` |
 | Rodar a prévia do desktop com recarga automática | `.venv\Scripts\python.exe dev.py` |
 | Gerar o instalador com PyInstaller, Inno Setup 6 e Zig no PATH | `.venv\Scripts\python.exe installer\build.py` |
-| Executar o autoteste do pacote | `build\dist\PingoDock\PingoDock.exe --selftest` |
+| Executar o autoteste do pacote | `build\dist\PingoDesk\PingoDesk.exe --selftest` |
 | Capturar as telas do README | `.venv\Scripts\python.exe docs\gerar_prints.py` |
 
 Os prints foram capturados com o aplicativo em execução, usando um perfil temporário com dados de demonstração.
 
 ### Protótipo de shell e teste de memória
 
-`\.venv\Scripts\python.exe dock.py --shell-prototype` inicia o protótipo em uma sessão de laboratório sem o shell do Explorer. Ele usa um perfil próprio em `%LOCALAPPDATA%\PingoDockShellLab`. A opção adicional `--preview` permite conferir a interface no desktop atual e não substitui o shell.
+`\.venv\Scripts\python.exe dock.py --shell-prototype` inicia o protótipo em uma sessão de laboratório sem o shell do Explorer. Ele usa um perfil próprio em `%LOCALAPPDATA%\PingoDeskShellLab`. A opção adicional `--preview` permite conferir a interface no desktop atual e não substitui o shell.
 
 O teste de substituição deve ser feito em uma sessão isolada e numa edição compatível, com o Explorer como shell para o primeiro cenário e o Pingo para os seguintes. A integração de notificações do Windows sem o Explorer e a reserva de espaço para janelas maximizadas ainda precisam de validação nesse modo. [Edições compatíveis com o Shell Launcher](https://learn.microsoft.com/en-us/windows/configuration/shell-launcher/)
 
@@ -271,7 +271,7 @@ No repouso, espere os cinco minutos de `-Aquecer`. O Pingo devolve o working set
 
 ## Licença
 
-O Pingo Dock é gratuito para **uso não comercial**, sob a [PolyForm Noncommercial License 1.0.0](LICENSE). Cópias e versões modificadas devem preservar a licença e o aviso de autoria **Copyright (c) 2026 Gabriel Nicolas**. Para uso comercial, entre em contato com o autor.
+O Pingo Desk é gratuito para **uso não comercial**, sob a [PolyForm Noncommercial License 1.0.0](LICENSE). Cópias e versões modificadas devem preservar a licença e o aviso de autoria **Copyright (c) 2026 Gabriel Nicolas**. Para uso comercial, entre em contato com o autor.
 
 As licenças de Poppins, Qt/PySide6 e Python estão listadas em [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

@@ -1,5 +1,5 @@
 @echo off
-rem Inicia a previa completa do Pingo Dock sem janela de console.
+rem Inicia a previa completa do Pingo Desk sem janela de console.
 cd /d "%~dp0"
 if not exist ".venv\pyvenv.cfg" (
     echo Criando ambiente virtual e instalando dependencias...

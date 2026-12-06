@@ -1,4 +1,4 @@
-"""Captura o Pingo Dock em execução, com um perfil temporário para documentação.
+"""Captura o Pingo Desk em execução, com um perfil temporário para documentação.
 
 Uso: .venv\\Scripts\\python.exe docs\\gerar_prints.py [--novidades]
 
@@ -52,7 +52,7 @@ def wait_for(condition, milliseconds=6000):
         if result := condition():
             return result
         QTest.qWait(60)
-    raise RuntimeError("Um elemento do Pingo Dock não ficou pronto para a captura.")
+    raise RuntimeError("Um elemento do Pingo Desk não ficou pronto para a captura.")
 
 
 def capture(screen, area, filename):
@@ -93,7 +93,7 @@ def capture_previews(group, screen, temp):
     item = next(entry for entry in group.items if isinstance(entry, dock.DockItem)
                 and "notepad.exe" in entry.match_names)
     files = {
-        "Planejamento.txt": "Pingo Dock\n\nPlanejamento da versão\n\n"
+        "Planejamento.txt": "Pingo Desk\n\nPlanejamento da versão\n\n"
                              "• Revisar o guia de boas-vindas\n• Conferir os atalhos\n• Testar a barra superior",
         "Notas.txt": "Notas da versão 1.4\n\nMenu Iniciar com busca\n"
                      "Prévia das janelas abertas\nControles na barra superior",
@@ -204,7 +204,7 @@ def capture_genie(group, screen):
     leader = group.leader
     items = [entry for entry in group.items if isinstance(entry, dock.DockItem)]
     item = items[len(items) // 2]
-    dock.APP_TITLE = "Pingo Dock"  # o perfil temporário roda como Dev; o print mostra o nome final
+    dock.APP_TITLE = "Pingo Desk"  # o perfil temporário roda como Dev; o print mostra o nome final
     settings = dock.SettingsWindow(group)
     settings.resize(760, 520)
     image = settings.grab().toImage()

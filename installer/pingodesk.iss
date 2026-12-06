@@ -1,18 +1,20 @@
-; Instalador do Pingo Dock (Inno Setup 6).
+; Instalador do Pingo Desk (Inno Setup 6).
 ; Gere com:  .venv\Scripts\python.exe installer\build.py
-; (o build.py empacota o PingoDock.exe antes e passa a versão em /DAppVersion)
+; (o build.py empacota o PingoDesk.exe antes e passa a versão em /DAppVersion)
 
 #ifndef AppVersion
   #define AppVersion "1.2.0"
 #endif
-#define AppName  "PingoDock"
-#define AppTitle "Pingo Dock"
-#define AppExe   "PingoDock.exe"
-; Nome antigo do produto: instalações dele são migradas para o Pingo Dock.
+#define AppName  "PingoDesk"
+#define AppTitle "Pingo Desk"
+#define AppExe   "PingoDesk.exe"
+; Nomes antigos do produto: instalações deles são migradas para o Pingo Desk.
 #define LegacyName "MacDock"
+#define PreviousName "PingoDock"
+#define PreviousTitle "Pingo Dock"
 
 [Setup]
-; Mesmo AppId do MacDock: instalar o Pingo Dock atualiza aquela instalação
+; Mesmo AppId do MacDock: instalar o Pingo Desk atualiza aquela instalação
 ; (em vez de deixar dois programas em "Aplicativos instalados").
 AppId={{8C1E6F2B-4C1A-4E7E-9E1D-2B6B8E3A9F41}
 AppName={#AppTitle}
@@ -28,8 +30,8 @@ UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir=..\dist
-OutputBaseFilename=PingoDock-Setup-{#AppVersion}
-SetupIconFile=pingodock.ico
+OutputBaseFilename=PingoDesk-Setup-{#AppVersion}
+SetupIconFile=pingodesk.ico
 ; Mostra a licença (uso não comercial) para o usuário aceitar antes de instalar.
 LicenseFile=..\LICENSE
 UninstallDisplayIcon={app}\{#AppExe}
@@ -47,18 +49,24 @@ RestartApplications=no
 Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [Tasks]
-Name: "startup"; Description: "Iniciar o Pingo Dock junto com o Windows"
+Name: "startup"; Description: "Iniciar o Pingo Desk junto com o Windows"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
 ; Restos do MacDock (nome antigo). A configuração em %APPDATA%\MacDock fica:
-; o Pingo Dock copia de lá na primeira vez que abre.
+; o Pingo Desk copia de lá na primeira vez que abre.
 Type: filesandordirs; Name: "{localappdata}\Programs\{#LegacyName}"
 Type: files; Name: "{autoprograms}\{#LegacyName}.lnk"
 Type: files; Name: "{autodesktop}\{#LegacyName}.lnk"
+; Pingo Dock (nome até a 1.4.14): o programa e os atalhos saem. Os dados em
+; %APPDATA%\PingoDock ficam, e o Pingo Desk copia de lá na primeira vez que abre,
+; junto com a entrada de "Iniciar com o Windows".
+Type: filesandordirs; Name: "{localappdata}\Programs\{#PreviousName}"
+Type: files; Name: "{autoprograms}\{#PreviousTitle}.lnk"
+Type: files; Name: "{autodesktop}\{#PreviousTitle}.lnk"
 
 [Files]
-Source: "..\build\dist\PingoDock\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\build\dist\PingoDesk\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppTitle}"; Filename: "{app}\{#AppExe}"
@@ -76,10 +84,10 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppTitle}}"; Flag
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsUpdate
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#AppExe}"; Flags: runhidden; RunOnceId: "StopPingoDock"
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im {#AppExe}"; Flags: runhidden; RunOnceId: "StopPingoDesk"
 
 [UninstallDelete]
-; As configurações, a agenda, as notas e a pasta backups (%APPDATA%\PingoDock)
+; As configurações, a agenda, as notas e a pasta backups (%APPDATA%\PingoDesk)
 ; ficam, para uma reinstalação manter tudo; só os registros de diagnóstico saem.
 Type: files; Name: "{userappdata}\{#AppName}\dock.log"
 Type: files; Name: "{userappdata}\{#AppName}\dock.log.1"
@@ -102,6 +110,8 @@ var
 begin
   { Garante que nenhuma cópia do dock (nem do MacDock antigo) esteja segurando arquivos. }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#AppExe}', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#PreviousName}.exe', '', SW_HIDE,
        ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#LegacyName}.exe', '', SW_HIDE,
        ewWaitUntilTerminated, ResultCode);

@@ -1,4 +1,4 @@
-"""Mantém a barra nativa oculta enquanto a interface do Pingo Dock está ativa."""
+"""Mantém a barra nativa oculta enquanto a interface do Pingo Desk está ativa."""
 
 import ctypes
 from ctypes import wintypes

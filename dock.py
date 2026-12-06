@@ -1,4 +1,4 @@
-"""Pingo Dock — um dock elegante para Windows (da família Pingo).
+"""Pingo Desk — um dock elegante para Windows (da família Pingo).
 
 Recursos:
   * ampliação dos ícones ao passar o mouse (efeito "magnification")
@@ -124,10 +124,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_NAME = "PingoDock"     # nome técnico: executável, pastas, registro
-APP_TITLE = "Pingo Dock"   # nome que aparece para o usuário
+APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
+APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
 APP_VERSION = "1.4.14"  # o build.py lê daqui a versão do instalador
-FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDock.exe (instalado)
+FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
 TRAY_PREVIEW = FROZEN and "--tray-preview" in sys.argv
@@ -139,18 +139,18 @@ WINDOWS_11_OR_LATER = sys.getwindowsversion().build >= 22000
 # visível através do painel arredondado. Use apenas a superfície Qt.
 LEGACY_POPUP_BLUR_SUPPORTED = not WINDOWS_11_OR_LATER
 # Instalado, a pasta do programa pode não ser gravável: configuração e log vão
-# para %APPDATA%\PingoDock. Em desenvolvimento, ficam na pasta do projeto.
+# para %APPDATA%\PingoDesk. Em desenvolvimento, ficam na pasta do projeto.
 DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / APP_NAME if FROZEN else APP_DIR
 if DEV_MODE:
-    APP_TITLE = "Pingo Dock Dev"
+    APP_TITLE = "Pingo Desk Dev"
     APP_VERSION += "-dev"
     DATA_DIR = APP_DIR / ".venv" / "dev-data"
 if TRAY_PREVIEW:
-    APP_TITLE = "Pingo Dock Prévia"
-    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PingoDockTrayPreview"
+    APP_TITLE = "Pingo Desk Prévia"
+    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PingoDeskTrayPreview"
 if SHELL_PROTOTYPE:
-    APP_TITLE = "Pingo Dock Shell"
-    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PingoDockShellLab"
+    APP_TITLE = "Pingo Desk Shell"
+    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PingoDeskShellLab"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = DATA_DIR / "config.json"
 
@@ -556,6 +556,20 @@ def trim_memory() -> None:
     kernel32.SetProcessWorkingSetSize(kernel32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
 
 
+_trim_timer: QTimer | None = None
+
+
+def schedule_trim(delay_ms: int = 1500) -> None:
+    """Agrupa pedidos seguidos (várias animações, janelas fechando) num só trim,
+    feito quando a interface fica parada."""
+    global _trim_timer
+    if QApplication.instance() is None:
+        return
+    if _trim_timer is None:
+        _trim_timer = QTimer(singleShot=True, timeout=trim_memory)
+    _trim_timer.start(delay_ms)
+
+
 def is_app_window(hwnd) -> bool:
     """Janela 'de verdade' de um app (a que apareceria na barra de tarefas)."""
     if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, GW_OWNER):
@@ -792,6 +806,23 @@ def install_crash_logging() -> None:
 
 
 _instance_mutex = None
+APP_USER_MODEL_ID = "PingoDesk.Desktop.App"
+
+
+def set_app_identity() -> None:
+    """Identidade do Pingo Desk no Windows (agrupamento de janelas e notificações),
+    antes de criar a QApplication. Dev e prévias usam um ID próprio para não se
+    misturarem com o Pingo Desk instalado."""
+    managed = DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE
+    identity = f"{APP_USER_MODEL_ID}.Dev" if managed else APP_USER_MODEL_ID
+    try:
+        _proto(shell32.SetCurrentProcessExplicitAppUserModelID, ctypes.c_long, wintypes.LPCWSTR)
+        result = shell32.SetCurrentProcessExplicitAppUserModelID(identity)
+    except (AttributeError, OSError) as error:
+        log(f"não foi possível definir a identidade do processo: {error}")
+        return
+    if result != 0:
+        log(f"o Windows recusou a identidade do processo (HRESULT {result & 0xFFFFFFFF:#010x})")
 
 
 def wait_for_previous_instance() -> None:
@@ -826,7 +857,7 @@ def restart_app() -> None:
     arguments += [flag for flag in sys.argv[1:] if flag.startswith("--") and flag != "--after"
                   and not flag.isdigit()]
     if not QProcess.startDetached(program, arguments + ["--after", str(os.getpid())]):
-        log("não foi possível reabrir o Pingo Dock após recarregar a configuração")
+        log("não foi possível reabrir o Pingo Desk após recarregar a configuração")
         return
     if _instance_mutex:
         kernel32.CloseHandle(_instance_mutex)
@@ -836,9 +867,9 @@ def restart_app() -> None:
 
 def already_running() -> bool:
     global _instance_mutex
-    name = "PingoDockDev" if DEV_MODE else APP_NAME
+    name = "PingoDeskDev" if DEV_MODE else APP_NAME
     if SHELL_PROTOTYPE:
-        name = "PingoDockShellLab"
+        name = "PingoDeskShellLab"
     _instance_mutex = kernel32.CreateMutexW(None, False, f"Local\\{name}_SingleInstance")
     return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
 
@@ -889,30 +920,44 @@ def set_startup(enabled: bool) -> None:
                 pass
 
 
-LEGACY_NAME = "MacDock"  # nome antigo do produto
+# Nomes antigos do produto, do mais recente ao mais antigo: Pingo Dock e MacDock.
+LEGACY_NAMES: tuple[str, ...] = ("PingoDock", "MacDock")
 
 
-def migrate_from_macdock() -> None:
-    """Quem usava o MacDock continua com os mesmos apps e opções no Pingo Dock:
-    copia a configuração antiga e troca a entrada de "Iniciar com o Windows"."""
+def migrate_legacy_install() -> None:
+    """Quem usava o Pingo Dock (ou o MacDock) continua com os mesmos apps, opções,
+    agenda, notas, backups e papéis de parede no Pingo Desk: na primeira abertura,
+    copia a pasta de dados antiga e troca a entrada de "Iniciar com o Windows"."""
     import shutil
 
+    appdata = Path(os.environ.get("APPDATA", str(Path.home())))
     if FROZEN and not CONFIG_PATH.exists():
-        old_dir = Path(os.environ.get("APPDATA", str(Path.home()))) / LEGACY_NAME
-        for name in ("config.json", "dock.log"):
-            if (old_dir / name).exists():
-                try:
-                    shutil.copy2(old_dir / name, DATA_DIR / name)
-                except OSError:
-                    pass
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
-            winreg.QueryValueEx(key, LEGACY_NAME)  # existe a entrada do MacDock?
-            winreg.DeleteValue(key, LEGACY_NAME)
-        set_startup(True)  # mesma escolha do usuário, agora com o nome novo
-    except OSError:
-        pass
+        for legacy in LEGACY_NAMES:
+            old_dir = appdata / legacy
+            if not (old_dir / "config.json").exists():
+                continue
+            try:
+                shutil.copytree(old_dir, DATA_DIR, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns("*.log", "*.log.1", "selftest.log"))
+                log(f"dados migrados de {old_dir}")
+            except OSError as error:
+                log(f"não foi possível migrar os dados de {old_dir}: {error}")
+            break
+    moved = False
+    for legacy in LEGACY_NAMES:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+                winreg.QueryValueEx(key, legacy)  # existe a entrada com o nome antigo?
+                winreg.DeleteValue(key, legacy)
+                moved = True
+        except OSError:
+            pass
+    if moved:
+        try:
+            set_startup(True)  # mesma escolha do usuário, agora com o nome novo
+        except OSError as error:
+            log(f"não foi possível migrar Iniciar com o Windows: {error}")
 
 
 # --------------------------------------------------------------------------
@@ -988,12 +1033,12 @@ def save_config(cfg: dict) -> None:
 
 
 # --------------------------------------------------------------------------
-# Atualizações: o instalador publicado numa pasta (ex.: \\servidor\TI\PingoDock)
-# junto com um latest.json  {"version": "1.2.0", "setup": "PingoDock-Setup-1.3.0.exe"}
+# Atualizações: o instalador publicado numa pasta (ex.: \\servidor\TI\PingoDesk)
+# junto com um latest.json  {"version": "1.2.0", "setup": "PingoDesk-Setup-1.3.0.exe"}
 # --------------------------------------------------------------------------
 def update_source(cfg: dict) -> str:
     """Onde procurar versão nova: config.json ou, na versão instalada, o
-    update_source.txt que o build.py coloca ao lado do PingoDock.exe."""
+    update_source.txt que o build.py coloca ao lado do PingoDesk.exe."""
     if cfg.get("update_source"):
         return cfg["update_source"].strip()
     if FROZEN:
@@ -1043,7 +1088,7 @@ def fetch_latest(source: str) -> dict | None:
 
 def run_update_installer(setup: str) -> None:
     """Baixa (se for URL) e roda o instalador em modo silencioso; ele fecha o dock,
-    atualiza e abre o dock de novo (parâmetro /UPDATE no pingodock.iss)."""
+    atualiza e abre o dock de novo (parâmetro /UPDATE no pingodesk.iss)."""
     def work() -> None:
         path = setup
         try:
@@ -1051,7 +1096,7 @@ def run_update_installer(setup: str) -> None:
                 import tempfile
                 import urllib.request
 
-                path = os.path.join(tempfile.gettempdir(), setup.rsplit("/", 1)[-1] or "PingoDock-Setup.exe")
+                path = os.path.join(tempfile.gettempdir(), setup.rsplit("/", 1)[-1] or "PingoDesk-Setup.exe")
                 urllib.request.urlretrieve(setup, path)
             os.startfile(path, arguments="/SILENT /SUPPRESSMSGBOXES /NORESTART /UPDATE")
         except Exception as exc:
@@ -1976,7 +2021,9 @@ class DockGroup:
         window = getattr(self, "settings_window", None)
         if window is None:
             window = self.settings_window = SettingsWindow(self)
-            window.destroyed.connect(lambda: setattr(self, "settings_window", None))
+            # As Configurações (prévias de papel de parede inclusive) são a janela
+            # mais pesada: depois de fechar, a memória volta ao Windows.
+            window.destroyed.connect(lambda: (setattr(self, "settings_window", None), schedule_trim(1000)))
         elif page is None:
             window.rebuild()
         if page:
@@ -2171,7 +2218,7 @@ class WindowPeek(QWidget):
         self.setAttribute(Qt.WA_StyledBackground)
         self.setObjectName("windowPeek")
         self.setStyleSheet("QWidget#windowPeek { background: #25282e; border: 1px solid #555962; }")
-        self.setWindowTitle("Prévia ampliada — Pingo Dock")
+        self.setWindowTitle("Prévia ampliada — Pingo Desk")
         self.setScreen(previews.dock.screen_ref)
         self.thumbnail = None
 
@@ -3364,6 +3411,7 @@ class DesktopMenuController(QObject):
             if self.menu is menu:
                 self.menu = None
             menu.deleteLater()
+            schedule_trim(1500)  # ícones e a imagem da saída animada do menu
 
         menu.aboutToHide.connect(forget)
         menu.popup_at(point, area)
@@ -3439,7 +3487,7 @@ class DesktopMenuController(QObject):
         menu.addSeparator()
 
         action(menu, "", "Alterar papel de parede…", lambda: self.group.show_settings("wallpaper"))
-        action(menu, "", "Configurações do Pingo Dock…", self.group.show_settings)
+        action(menu, "", "Configurações do Pingo Desk…", self.group.show_settings)
         action(menu, "", "Configurações de exibição", lambda: os.startfile("ms-settings:display"))
         menu.addSeparator()
         action(menu, "", "Mais opções (Windows)",
@@ -3606,6 +3654,7 @@ class Dock(QWidget):
         self.last_state = None
         self.last_frame = time.monotonic()
         self.motion_enabled = popup_animations_enabled()
+        window_genie.release_memory = lambda: schedule_trim(1500)
         self.genie = window_genie.WindowGenie(
             lambda: bool(self.cfg.get("window_dock_animation", True)) and self.motion_enabled)
         QApplication.instance().aboutToQuit.connect(self.genie.shutdown)
@@ -3853,17 +3902,17 @@ class Dock(QWidget):
             first = self.update_info is None or self.update_info["version"] != result["version"]
             self.update_info = result
             if first or self.update_manual:
-                self.show_banner(f"Nova versão {result['version']} do Pingo Dock — clique para atualizar",
+                self.show_banner(f"Nova versão {result['version']} do Pingo Desk — clique para atualizar",
                                  25, self.start_update)
         elif self.update_manual:
-            text = (f"O Pingo Dock está atualizado (versão {APP_VERSION})" if result["version"]
+            text = (f"O Pingo Desk está atualizado (versão {APP_VERSION})" if result["version"]
                     else "Não foi possível verificar atualizações (veja o dock.log)")
             self.show_banner(text, 5)
         return True
 
     def start_update(self) -> None:
         if self.update_info:
-            self.show_banner("Atualizando o Pingo Dock…", 30)
+            self.show_banner("Atualizando o Pingo Desk…", 30)
             run_update_installer(self.update_info["setup"])
 
     def show_banner(self, text: str, seconds: float, action=None) -> None:
@@ -4136,7 +4185,7 @@ class Dock(QWidget):
         own_pid = os.getpid()
         for hwnd, pid, name in windows:
             if pid == own_pid:
-                continue  # janelas do próprio Pingo Dock (Configurações, boas-vindas)
+                continue  # janelas do próprio Pingo Desk (Configurações, boas-vindas)
             ex_style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
             if ex_style & WS_EX_LAYERED and ex_style & 0x20:  # WS_EX_TRANSPARENT
                 continue
@@ -4838,7 +4887,7 @@ class Dock(QWidget):
         if not any(it.is_trash for it in self.items):
             add.addAction("Adicionar Lixeira", self.add_trash)
 
-        menu.addAction("Configurações do Pingo Dock…", self.group.show_settings)
+        menu.addAction("Configurações do Pingo Desk…", self.group.show_settings)
 
         menu.addSeparator()
         lead = self.group.leader or self  # atalho e atualizações ficam com o dock principal
@@ -4851,7 +4900,7 @@ class Dock(QWidget):
             hide_text += f"\t{self.cfg['hotkey']}"
         menu.addAction(hide_text, lambda: self.group.set_forced("hide"))
         help_menu = menu.addMenu("Ajuda e atualizações")
-        help_menu.addAction("Como usar o Pingo Dock", self.group.show_welcome)
+        help_menu.addAction("Como usar o Pingo Desk", self.group.show_welcome)
         if lead.update_info:
             help_menu.addAction(f"Atualizar para a versão {lead.update_info['version']}…", lead.start_update)
         elif update_source(self.cfg):
@@ -5320,7 +5369,7 @@ class SettingsMonitorMap(QWidget):
 
 
 class SettingsWindow(QWidget):
-    """Configurações do Pingo Dock em janela, no estilo dos Ajustes do macOS.
+    """Configurações do Pingo Desk em janela, no estilo dos Ajustes do macOS.
     Pertence ao grupo (não a um dock) para sobreviver quando os docks são recriados."""
 
     def __init__(self, group):
@@ -6104,7 +6153,7 @@ class SettingsWindow(QWidget):
             startup.setToolTip("A inicialização automática está desativada nesta prévia.")
             detail = "Indisponível na prévia de desenvolvimento."
         elif state == "stale":
-            detail = "A entrada atual abre outra cópia do Pingo Dock. Ative para corrigir."
+            detail = "A entrada atual abre outra cópia do Pingo Desk. Ative para corrigir."
         else:
             detail = None
         self.row(card, "Iniciar com o Windows", startup, detail)
@@ -6121,7 +6170,7 @@ class SettingsWindow(QWidget):
         self.row(card, "Restaurar padrões", self.button("Restaurar…", self.reset_settings),
                  "Volta às preferências e apps iniciais. Agenda e notas continuam.")
         card = self.card("Ajuda e atualizações")
-        self.row(card, "Como usar o Pingo Dock", self.button("Abrir", self.group.show_welcome))
+        self.row(card, "Como usar o Pingo Desk", self.button("Abrir", self.group.show_welcome))
         if lead is not None and lead.update_info:
             self.row(card, f"Versão {lead.update_info['version']} disponível",
                      self.button("Atualizar…", lead.start_update))
@@ -6146,9 +6195,9 @@ class SettingsWindow(QWidget):
         return settings_backup.DataFiles(CONFIG_PATH, AGENDA_PATH, NOTES_PATH)
 
     def export_settings(self) -> None:
-        suggested = Path.home() / "Documents" / f"PingoDock-backup-{time.strftime('%Y-%m-%d')}.json"
+        suggested = Path.home() / "Documents" / f"PingoDesk-backup-{time.strftime('%Y-%m-%d')}.json"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar configurações", str(suggested),
-                                              "Backup do Pingo Dock (*.json)")
+                                              "Backup do Pingo Desk (*.json)")
         if not path:
             return
         self.group.save()
@@ -6163,7 +6212,7 @@ class SettingsWindow(QWidget):
 
     def import_settings(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Importar configurações", str(Path.home() / "Documents"),
-                                              "Backup do Pingo Dock (*.json)")
+                                              "Backup do Pingo Desk (*.json)")
         if not path:
             return
         try:
@@ -6174,7 +6223,7 @@ class SettingsWindow(QWidget):
         answer = QMessageBox.question(
             self, "Importar configurações",
             "Substituir as configurações, a agenda e as notas atuais pelas do arquivo? "
-            "Uma cópia dos dados atuais fica guardada e o Pingo Dock será recarregado.",
+            "Uma cópia dos dados atuais fica guardada e o Pingo Desk será recarregado.",
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if answer != QMessageBox.Yes:
             return
@@ -6184,7 +6233,7 @@ class SettingsWindow(QWidget):
     def reset_settings(self) -> None:
         answer = QMessageBox.question(
             self, "Restaurar padrões",
-            "Voltar às preferências e aos apps iniciais do Pingo Dock? A agenda e as notas "
+            "Voltar às preferências e aos apps iniciais do Pingo Desk? A agenda e as notas "
             "continuam, e uma cópia das configurações atuais fica guardada.",
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if answer != QMessageBox.Yes:
@@ -6197,7 +6246,7 @@ class SettingsWindow(QWidget):
         try:
             saved = change()
         except OSError as error:
-            QMessageBox.warning(self, "Pingo Dock", f"Não foi possível gravar: {error.strerror or error}. "
+            QMessageBox.warning(self, "Pingo Desk", f"Não foi possível gravar: {error.strerror or error}. "
                                                     "Os dados atuais foram mantidos.")
             return
         log(f"{message}; cópia anterior em {saved}" if saved else message)
@@ -6222,12 +6271,12 @@ class SettingsWindow(QWidget):
         return keys
 
 def pingo_icon() -> QIcon:
-    """Ícone do Pingo Dock para as janelas próprias (Configurações, boas-vindas)."""
+    """Ícone do Pingo Desk para as janelas próprias (Configurações, boas-vindas)."""
     if FROZEN:
         icon = QFileIconProvider().icon(QFileInfo(sys.executable))
         if not icon.isNull():
             return icon
-    return QIcon(str(APP_DIR / "installer" / "pingodock.ico"))
+    return QIcon(str(APP_DIR / "installer" / "pingodesk.ico"))
 
 
 def selftest() -> int:
@@ -6924,7 +6973,7 @@ class NetworkPopup(BarPopup):
     def __init__(self, bar):
         super().__init__(bar, Qt.Popup)
         self.bar = bar
-        self.setWindowTitle("Redes Wi-Fi — Pingo Dock")
+        self.setWindowTitle("Redes Wi-Fi — Pingo Desk")
         self.setFixedSize(320, 430)
         self.connected_ssids = set()
         self.available_networks = {}
@@ -9050,7 +9099,7 @@ class StartLauncher(ControlGlassPopup):
     def __init__(self, dock):
         super().__init__(dock)
         self.dock = dock
-        self.setWindowTitle("Iniciar — Pingo Dock")
+        self.setWindowTitle("Iniciar — Pingo Desk")
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setObjectName("startLauncher")
         self.search = QLineEdit()
@@ -9471,7 +9520,7 @@ class StartLauncher(ControlGlassPopup):
                     self.apps.setCurrentItem(item)
             actions = self.matching_actions(query)
             if actions:
-                # Ações do Pingo Dock depois dos apps: o app procurado continua no topo.
+                # Ações do Pingo Desk depois dos apps: o app procurado continua no topo.
                 header = QTreeWidgetItem(self.apps, ["Ações rápidas"])
                 header.setFlags(Qt.ItemIsEnabled)
                 header.setForeground(0, self.section_color)
@@ -9513,8 +9562,8 @@ class StartLauncher(ControlGlassPopup):
     def start_actions(self) -> list[tuple[str, str, str, str]]:
         """(chave, nome, palavras extras para a busca, descrição) das ações rápidas."""
         actions = [
-            ("settings", "Configurações do Pingo Dock", "ajustes preferencias opcoes pingo dock",
-             "Abre as Configurações do Pingo Dock"),
+            ("settings", "Configurações do Pingo Desk", "ajustes preferencias opcoes pingo dock",
+             "Abre as Configurações do Pingo Desk"),
             ("appearance", "Aparência e perfis rápidos", "tema perfil foco leve equilibrado visual",
              "Abre Configurações › Aparência"),
             ("wallpaper", "Papel de parede", "fundo wallpaper imagem tela",
@@ -9949,7 +9998,7 @@ class BackgroundTray(ControlGlassPopup):
     def __init__(self, bar):
         super().__init__(bar, Qt.Tool | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setWindowTitle("Aplicativos em segundo plano — Pingo Dock")
+        self.setWindowTitle("Aplicativos em segundo plano — Pingo Desk")
         self.content = QWidget()
         self.grid = QGridLayout(self.content)
         self.grid.setContentsMargins(0, 0, 0, 0)
@@ -10339,7 +10388,7 @@ class CalendarPopup(ControlGlassPopup):
 
     def __init__(self, bar):
         super().__init__(bar)
-        self.setWindowTitle("Calendário — Pingo Dock")
+        self.setWindowTitle("Calendário — Pingo Desk")
         self.setAccessibleName("Calendário")
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -11066,7 +11115,7 @@ class AppointmentNotice(ControlGlassPopup):
     def __init__(self, bar):
         super().__init__(bar, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setWindowTitle("Compromisso — Pingo Dock")
+        self.setWindowTitle("Compromisso — Pingo Desk")
         self.setAccessibleName("Aviso de compromisso")
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
@@ -11294,7 +11343,7 @@ class NotesPopup(ControlGlassPopup):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("Notas — Pingo Dock")
+        self.setWindowTitle("Notas — Pingo Desk")
         self.locale = QLocale("pt_BR")
         self.task_animations = {}
         self.removing = set()
@@ -11586,7 +11635,7 @@ class BluetoothPopup(ControlGlassPopup):
 
     def __init__(self, bar):
         super().__init__(bar)
-        self.setWindowTitle("Dispositivos Bluetooth — Pingo Dock")
+        self.setWindowTitle("Dispositivos Bluetooth — Pingo Desk")
         self.setAccessibleName("Dispositivos Bluetooth")
         self.entering = set()
         self.rows = {}
@@ -11938,7 +11987,7 @@ class ControlCenter(ControlGlassPopup):
 
     def __init__(self, bar):
         super().__init__(bar)
-        self.setWindowTitle("Central de Controle — Pingo Dock")
+        self.setWindowTitle("Central de Controle — Pingo Desk")
         self.tooltip_target = None
         self.tooltip_timer = QTimer(self, singleShot=True, interval=420, timeout=self.show_control_tooltip)
         self.tooltip = PanelTooltip(self)
@@ -13141,7 +13190,7 @@ class TopBar(QWidget):
                        lambda: self.open_taskbar_action("ms-settings:taskbar"))
         if self.group is not None:
             menu.addSeparator()
-            menu.addAction("Configurações do Pingo Dock…", lambda: self.group.show_settings("appearance"))
+            menu.addAction("Configurações do Pingo Desk…", lambda: self.group.show_settings("appearance"))
             menu.addAction("Personalizar Central de Controle…", self.edit_control_center)
         try:
             menu.exec(point)
@@ -13561,13 +13610,13 @@ class WelcomeIllustration(QWidget):
 class WelcomeDialog(QDialog):
     def __init__(self, group):
         super().__init__(group.leader, Qt.Dialog | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
-        self.setWindowTitle("Boas-vindas ao Pingo Dock")
+        self.setWindowTitle("Boas-vindas ao Pingo Desk")
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.setAttribute(Qt.WA_TranslucentBackground)
         dock = group.leader
         light = dock is not None and dock.theme_name == "light"
         self.pages = [
-            ("Conheça o Pingo Dock",
+            ("Conheça o Pingo Desk",
              "Abra aplicativos pelo menu Iniciar ou pelos ícones do Dock. Para fixar um aplicativo, arraste o atalho dele até o Dock."
              if group.top_bar is not None else
              "Clique em um ícone para abrir ou voltar a um aplicativo. Arraste um atalho até o Dock para fixá-lo."),
@@ -13680,8 +13729,9 @@ def main() -> None:
     if already_running():
         return
     install_crash_logging()
+    set_app_identity()
     if not (DEV_MODE or TRAY_PREVIEW or SHELL_PROTOTYPE):
-        migrate_from_macdock()
+        migrate_legacy_install()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     configure_ui_font(app)
@@ -13707,7 +13757,7 @@ def main() -> None:
             group.desktop_menu = DesktopMenuController(group)
             app.aboutToQuit.connect(group.desktop_menu.close)
     if FROZEN and not SHELL_PROTOTYPE:
-        guard = Path(sys.executable).with_name("PingoDockTaskbar.exe")
+        guard = Path(sys.executable).with_name("PingoDeskTaskbar.exe")
         try:
             subprocess.Popen([str(guard), str(os.getpid()), str(int(group.top_bar.winId()))],
                              creationflags=subprocess.CREATE_NO_WINDOW)
@@ -13722,4 +13772,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if FROZEN:
+        import multiprocessing
+
+        # No PingoDesk.exe, um processo filho do multiprocessing nunca reabre a interface.
+        multiprocessing.freeze_support()
     main()

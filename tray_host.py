@@ -147,7 +147,7 @@ class TrayHost:
         self.recovery.timeout.connect(self.recover)
         if not self.registered:
             return
-        self.hwnd = user.CreateWindowExW(0x88, wc.name, "Pingo Dock notification receiver",
+        self.hwnd = user.CreateWindowExW(0x88, wc.name, "Pingo Desk notification receiver",
                                          0x80000000, 0, 0, 0, 0, None, None, self.instance, None)
         if self.hwnd:
             self.raise_receiver()
