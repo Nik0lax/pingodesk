@@ -23,7 +23,8 @@
   <img alt="Licença" src="https://img.shields.io/badge/uso-n%C3%A3o%20comercial-30d158">
 </p>
 
-<!-- PRINT: capa — desktop completo com a barra superior, o Dock e um papel de parede do Pingo -->
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/49c11b49-b61e-4acf-a127-e9873270bc8b" />
+
 
 ---
 
@@ -53,7 +54,8 @@ Seus apps favoritos e abertos lado a lado, com ícones nítidos que crescem quan
 - Lixeira, Explorador de Arquivos e Acessibilidade sempre à mão.
 - Ocultação automática quando uma janela está maximizada.
 
-<!-- PRINT: Dock com miniaturas de janelas abertas -->
+<img width="957" height="119" alt="image" src="https://github.com/user-attachments/assets/917c91a0-ba55-4ef8-9c21-16c54cb05e1c" />
+
 
 ### 🧭 Barra superior
 
@@ -65,13 +67,14 @@ Tudo o que você precisa olhar de relance, sem ocupar espaço.
 - Bandeja dos apps em segundo plano, com os menus originais de cada um.
 - Estilos **Vidro fosco**, **Igual ao Dock**, **Preto**, **Branco** e **Transparente**.
 
-<!-- PRINT: barra superior em destaque, com indicadores e relógio -->
+<img width="1920" height="98" alt="image" src="https://github.com/user-attachments/assets/72aa3c81-bd4c-4373-8a5a-e0272ceb29e7" />
 
 ### 🎛️ Central de Controle
 
 Wi-Fi, Bluetooth, Não incomodar, Luz noturna, brilho, volume, teclado e plano de energia num único painel. Ligue a Luz noturna com um clique, sem abrir as Configurações do Windows.
 
-<!-- PRINT: Central de Controle aberta -->
+<img width="430" height="696" alt="image" src="https://github.com/user-attachments/assets/210a1ac1-b1d1-46d3-ab36-1889e8e5bd84" />
+
 
 ### 📅 Agenda e lembretes
 
@@ -82,25 +85,29 @@ Seus compromissos direto no calendário da barra superior.
 - Uma pílula ao lado do relógio mostra quanto falta para o próximo compromisso. O ponto fica amarelo nos últimos 5 minutos e vermelho na hora.
 - Na hora, um aviso desce da barra com **Concluir** e **Adiar 10 min**.
 
-<!-- PRINT: calendário com compromissos e o aviso na hora -->
+<img width="367" height="502" alt="image" src="https://github.com/user-attachments/assets/536e5e12-83c7-4b22-b380-761c20a60319" />
+
 
 ### 🔎 Iniciar com busca
 
 Pressione a **tecla Windows** e digite. A busca ignora acentos, prioriza o nome exato e também encontra **ações rápidas**: Configurações, Papel de parede, Novo compromisso, Notas, Documentos, Downloads e mais.
 
-<!-- PRINT: Iniciar com uma busca e as ações rápidas -->
+<img width="461" height="652" alt="image" src="https://github.com/user-attachments/assets/c201ac1a-f73c-4b7c-b0ad-0ba1ad69f787" />
+
 
 ### 📝 Notas rápidas
 
 Um bloco na barra superior para as pendências do dia e anotações livres, salvas automaticamente.
 
-<!-- PRINT: bloco de notas aberto -->
+<img width="380" height="337" alt="image" src="https://github.com/user-attachments/assets/e0fd9905-904e-4798-b9d8-d12044eec0d1" />
+
 
 ### 🖱️ Menu da área de trabalho
 
 O clique direito no desktop ganha um menu moderno com Nova pasta, Novo, Organizar e exibir, Colar, Abrir no Terminal e no VS Code, e o papel de parede. O menu clássico do Windows continua a um clique, em **Mais opções**.
 
-<!-- PRINT: menu do clique direito na área de trabalho -->
+<img width="322" height="456" alt="image" src="https://github.com/user-attachments/assets/e4becdca-4b46-4ac8-a0fd-db6d92b7f57c" />
+
 
 ### 🎨 Personalização
 
@@ -109,7 +116,8 @@ O clique direito no desktop ganha um menu moderno com Nova pasta, Novo, Organiza
 - Tamanho dos ícones, ampliação, desfoque, tema e monitores à sua escolha.
 - **Backup** das configurações, da agenda e das notas, para levar para outro PC.
 
-<!-- PRINT: janela de Configurações -->
+<img width="809" height="601" alt="image" src="https://github.com/user-attachments/assets/ac823db5-1411-45d0-8761-192e40f1a3d0" />
+
 
 ### ⌨️ Atalhos de teclado
 
