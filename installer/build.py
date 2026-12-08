@@ -43,8 +43,7 @@ UNUSED = [
     "PySide6/plugins/imageformats/qicns.dll", "PySide6/plugins/imageformats/qtga.dll",
     "PySide6/plugins/imageformats/qtiff.dll", "PySide6/plugins/imageformats/qwbmp.dll",
     "PySide6/plugins/imageformats/qwebp.dll",
-    "libcrypto-3.dll", "libcrypto-3-x64.dll", "libssl-3-x64.dll", "_hashlib.pyd",
-    "_bz2.pyd", "_lzma.pyd",  # (_socket/select ficam: atualização por http)
+    # ssl, hashlib, bz2 e lzma ficam: o download de vídeos (yt-dlp) usa https.
 ]
 
 
@@ -165,11 +164,18 @@ def main() -> None:
         "--distpath", BUILD / "dist", "--workpath", BUILD / "work", "--specpath", BUILD,
         "--exclude-module", "tkinter", "--exclude-module", "unittest",
         "--exclude-module", "pydoc", "--exclude-module", "xmlrpc",
-        "--exclude-module", "ssl", "--exclude-module", "asyncio",
+        # Download de vídeos: roda o próprio PingoDesk.exe com --video-download.
+        "--hidden-import", "video_download", "--collect-submodules", "yt_dlp",
         ROOT / "dock.py")
 
     internal = APP / "_internal"
     shutil.copy2(guard, APP / guard.name)
+    # ffmpeg mínimo (só junta vídeo e áudio) para o download de vídeos funcionar
+    # sem nada instalado no PC. Gerado pelo installer/build_ffmpeg.sh.
+    ffmpeg = INSTALLER / "ffmpeg.exe"
+    if not ffmpeg.is_file():
+        sys.exit("falta installer/ffmpeg.exe: gere com installer/build_ffmpeg.sh (veja o cabeçalho do script)")
+    shutil.copy2(ffmpeg, APP / "ffmpeg.exe")
     before = sum(f.stat().st_size for f in APP.rglob("*") if f.is_file())
     for rel in UNUSED:
         target = internal / rel

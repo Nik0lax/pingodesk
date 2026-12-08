@@ -13,6 +13,7 @@ $deviceType = [Windows.Devices.Enumeration.DeviceInformation, Windows.Devices.En
 $collectionType = [Windows.Devices.Enumeration.DeviceInformationCollection, Windows.Devices.Enumeration, ContentType=WindowsRuntime]
 $kindType = [Windows.Devices.Enumeration.DeviceInformationKind, Windows.Devices.Enumeration, ContentType=WindowsRuntime]
 $pairType = [Windows.Devices.Enumeration.DevicePairingResult, Windows.Devices.Enumeration, ContentType=WindowsRuntime]
+$unpairType = [Windows.Devices.Enumeration.DeviceUnpairingResult, Windows.Devices.Enumeration, ContentType=WindowsRuntime]
 $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
     $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and
     $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
@@ -43,6 +44,23 @@ if ($enabled -and $request.action -eq 'pair') {
     if ($null -ne $device) {
         $pairing = AwaitResult ($device.Pairing.PairAsync()) $pairType 60000
         $result = [string]$pairing.Status
+    } else {
+        $result = 'NotFound'
+    }
+}
+if ($request.action -eq 'unpair') {
+    # Pareados conhecidos chegam pelo endereço (12 dígitos hex); os da busca, pelo id do Windows.
+    $device = $null
+    if ($request.value -match '^[0-9a-fA-F]{12}$') {
+        $btType = [Windows.Devices.Bluetooth.BluetoothDevice, Windows.Devices.Bluetooth, ContentType=WindowsRuntime]
+        $bt = AwaitResult ($btType::FromBluetoothAddressAsync([Convert]::ToUInt64($request.value, 16))) $btType 15000
+        if ($null -ne $bt) { $device = $bt.DeviceInformation }
+    } else {
+        $device = AwaitResult ($deviceType::CreateFromIdAsync(
+            $request.value, [string[]]@(), $kindType::AssociationEndpoint)) $deviceType
+    }
+    if ($null -ne $device) {
+        $result = [string](AwaitResult ($device.Pairing.UnpairAsync()) $unpairType 20000).Status
     } else {
         $result = 'NotFound'
     }

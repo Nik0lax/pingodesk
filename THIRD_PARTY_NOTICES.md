@@ -28,6 +28,22 @@ que **não** é alterada pela licença do Pingo Desk.
 - Licença: **PSF License Agreement**. Texto completo em [licenses/Python-PSF.txt](licenses/Python-PSF.txt).
 - <https://www.python.org/>
 
+## FFmpeg
+
+- Copyright © os autores do FFmpeg.
+- Licença: **LGPL 2.1 ou posterior** (compilado sem `--enable-gpl` e sem bibliotecas externas).
+  Texto da LGPL em [licenses/LGPL-3.0.txt](licenses/LGPL-3.0.txt).
+- O `ffmpeg.exe` distribuído é uma compilação mínima do FFmpeg 8.1.4, sem alterações no código,
+  feita com o script `installer/build_ffmpeg.sh` deste repositório. Código-fonte:
+  <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>
+- <https://ffmpeg.org/>
+
+## yt-dlp
+
+- Licença: **Unlicense** (domínio público).
+- Vem embutido no instalador; o Pingo Desk baixa versões novas do release oficial
+  (<https://github.com/yt-dlp/yt-dlp/releases>) conferindo o SHA-256 publicado.
+
 ## Empacotamento
 
 O instalador é gerado com [PyInstaller](https://pyinstaller.org/) (GPL-2.0 com exceção que permite

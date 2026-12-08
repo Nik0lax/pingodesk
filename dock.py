@@ -42,6 +42,12 @@ from collections import Counter, OrderedDict
 from ctypes import wintypes
 from pathlib import Path
 
+if __name__ == "__main__" and "--video-download" in sys.argv:
+    # PingoDesk.exe instalado: o dock usa o próprio executável como processo de
+    # download (sem carregar Qt nem abrir janelas).
+    import video_download
+    raise SystemExit(video_download.main(sys.argv[sys.argv.index("--video-download") + 1:]))
+
 import desktop_menu
 import settings_backup
 import window_genie
@@ -126,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.5.0"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.0"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -978,6 +984,8 @@ DEFAULT_CONFIG = {
     "blur": True,           # fundo desfocado atrás do painel
     "hotkey": "Ctrl+Alt+F9" if DEV_MODE else "Ctrl+Alt+D",  # mostrar/esconder o dock
     "update_source": "",    # pasta ou URL com o latest.json (vazio = não procura)
+    "download_folder": "",  # vídeos baixados (vazio = pasta Downloads do usuário)
+    "download_quality": "best",
     "apps": [],
 }
 
@@ -1895,8 +1903,9 @@ class BlurBehind(QWidget):
             self.show()
         if not self.blur_on:
             self.blur_on = enable_blur(hwnd)
-        if newly_shown:
-            self.stay_below(dock_hwnd)
+        # Sempre logo abaixo do painel: ao ganhar foco o painel muda de ordem e o
+        # desfoque ficava escondido até a próxima repintura (o fundo parecia transparente).
+        self.stay_below(dock_hwnd)
 
     def stay_below(self, dock_hwnd: int) -> None:
         if self.isVisible():
@@ -5418,6 +5427,7 @@ class SettingsWindow(QWidget):
             ("appearance", "Aparência", "", "#8e5cf7"),
             ("wallpaper", "Papel de parede", "\ue91b", "#168b87"),
             ("displays", "Monitores", "", "#30b0c7"),
+            ("downloads", "Downloads", "", "#30a46c"),
             ("general", "Geral", "", "#8e8e93"),
         ):
             item = SettingsSidebarItem(label, glyph, color)
@@ -6179,6 +6189,33 @@ class SettingsWindow(QWidget):
 
 
 
+    def page_downloads(self):
+        cfg = self.group.cfg
+        folder = download_folder(cfg)
+        card = self.card(None, "Cole links de redes sociais e do YouTube no ícone de download da barra superior.")
+        self.row(card, "Pasta dos vídeos", self.button("Alterar…", self.choose_download_folder), str(folder))
+        if cfg.get("download_folder"):
+            self.row(card, "Voltar para a pasta Downloads", self.button("Restaurar", lambda: self.set_download_option("download_folder", "")))
+        quality = str(cfg.get("download_quality") or "best")
+        card = self.card("Qualidade", "Quando o vídeo não tem a qualidade escolhida, o Pingo Desk baixa a "
+                                      "mais próxima abaixo dela. Só áudio salva o som do vídeo.")
+        self.row(card, "Qualidade do vídeo", self.segmented(
+            [(label, key) for key, label in DOWNLOAD_QUALITIES], quality if quality in dict(DOWNLOAD_QUALITIES) else "best",
+            lambda value: self.set_download_option("download_quality", value)))
+
+    def set_download_option(self, key, value):
+        self.group.cfg[key] = value
+        self.group.save()
+        if key == "download_folder":
+            QTimer.singleShot(0, self, self.rebuild)
+
+    def choose_download_folder(self):
+        current = str(download_folder(self.group.cfg))
+        folder = QFileDialog.getExistingDirectory(self, "Pasta dos vídeos baixados", current)
+        if folder:
+            self.set_download_option("download_folder", str(Path(folder)))
+            self.show_toast(f"Vídeos serão salvos em {Path(folder).name or folder}")
+
     def toggle_startup(self, enabled: bool) -> None:
         try:
             set_startup(enabled)
@@ -6769,128 +6806,140 @@ def draw_lock_glyph(painter, center, color):
     painter.restore()
 
 
+def wifi_signal_words(level):
+    if level is None or level < 0:
+        return ""
+    return "sinal forte" if level >= 70 else "sinal bom" if level >= 40 else "sinal fraco"
+
+
 class WifiNetworkDelegate(QStyledItemDelegate):
-    """Linha no estilo do menu de Wi-Fi do macOS: círculo com o sinal, nome e cadeado."""
+    """Linha de rede no padrão do painel Bluetooth: selo com o sinal, nome, detalhe e ação."""
 
     def __init__(self, popup):
         super().__init__(popup)
         self.popup = popup
 
     def sizeHint(self, option, index):
-        return QSize(option.rect.width(), 36)
+        return QSize(0, 50)
 
     def paint(self, painter, option, index):
+        popup = self.popup
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        ink = QColor(POPUP_COLORS[self.popup.surface][3])
         rect = QRectF(option.rect)
-        if option.state & (QStyle.State_MouseOver | QStyle.State_Selected):
-            hover = QColor(ink)
-            hover.setAlpha(30)
+        enabled = bool(option.state & QStyle.State_Enabled)
+        hovered = enabled and bool(option.state & (QStyle.State_MouseOver | QStyle.State_Selected))
+        if hovered:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(hover)
-            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 7, 7)
+            painter.setBrush(popup.highlight)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 12, 12)
+        name = index.data(Qt.UserRole)
         level = index.data(Qt.UserRole + 2)
         level = 100 if level is None or level < 0 else level
-        circle = QRectF(rect.left() + 6, rect.center().y() - 13, 26, 26)
-        disc = QColor(ink)
-        disc.setAlpha(38)
+        badge = QRectF(rect.left() + 9, rect.center().y() - 15, 30, 30)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(disc)
-        painter.drawEllipse(circle)
-        faded = QColor(ink)
+        painter.setBrush(popup.neutral)
+        painter.drawEllipse(badge)
+        faded = QColor(popup.ink)
         faded.setAlpha(70)
-        draw_wifi_glyph(painter, circle.center(), 0.95, ink, level, faded)
-        painter.setPen(ink)
-        painter.setFont(option.font)
-        text_rect = rect.adjusted(42, 0, -30, 0)
-        name = painter.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight,
-                                                int(text_rect.width()))
-        painter.drawText(text_rect, Qt.AlignLeft | Qt.AlignVCenter, name)
-        if index.data(Qt.UserRole + 1):
-            lock = QColor(ink)
-            lock.setAlpha(150)
-            draw_lock_glyph(painter, QPointF(rect.right() - 15, rect.center().y()), lock)
+        draw_wifi_glyph(painter, badge.center() + QPointF(0, 1), 1.0, popup.ink, level, faded)
+
+        connecting = popup.connecting_to() == name
+        right = 10
+        if connecting:
+            paint_bluetooth_activity(painter, QPointF(rect.right() - 17, rect.center().y()),
+                                     popup.secondary, popup.activity)
+            right = 34
+        elif hovered:
+            pill = QRectF(rect.right() - 84, rect.center().y() - 13, 76, 26)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(CONTROL_ACCENT)
+            painter.drawRoundedRect(pill, 13, 13)
+            font = QFont(option.font)
+            font.setPixelSize(12)
+            font.setWeight(QFont.DemiBold)
+            painter.setFont(font)
+            painter.setPen(Qt.white)
+            painter.drawText(pill, Qt.AlignCenter, "Conectar")
+            right = 92
+        elif index.data(Qt.UserRole + 1):
+            draw_lock_glyph(painter, QPointF(rect.right() - 17, rect.center().y()), QColor(popup.secondary))
+            right = 30
+
+        text = rect.adjusted(50, 0, -right, 0)
+        font = QFont(option.font)
+        font.setPixelSize(13)
+        font.setWeight(QFont.Medium)
+        painter.setFont(font)
+        painter.setPen(popup.ink)
+        shown = painter.fontMetrics().elidedText(index.data(Qt.DisplayRole), Qt.ElideRight, max(0, int(text.width())))
+        painter.drawText(text.adjusted(0, 7, 0, -24), Qt.AlignBottom | Qt.AlignLeft, shown)
+        font.setPixelSize(11)
+        font.setWeight(QFont.Normal)
+        painter.setFont(font)
+        detail, color = popup.network_detail(index)
+        painter.setPen(color)
+        shown = painter.fontMetrics().elidedText(detail, Qt.ElideRight, max(0, int(text.width())))
+        painter.drawText(text.adjusted(0, 27, 0, -6), Qt.AlignTop | Qt.AlignLeft, shown)
         painter.restore()
 
 
 class WifiConnectedRow(QWidget):
-    """Rede conectada: círculo azul com o glifo branco, como no macOS."""
+    """Rede conectada: selo azul com o glifo branco, nome e qualidade do sinal."""
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
         self.name = ""
-        self.ink = QColor("#ffffff")
-        self.setFixedHeight(38)
+        self.detail = ""
+        self.setFixedHeight(50)
 
     def paintEvent(self, event):
+        popup = self.popup
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        circle = QRectF(6, self.height() / 2 - 13, 26, 26)
+        badge = QRectF(9, self.height() / 2 - 15, 30, 30)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(MAC_BLUE))
-        painter.drawEllipse(circle)
-        draw_wifi_glyph(painter, circle.center(), 0.95, QColor("#ffffff"))
+        painter.setBrush(CONTROL_ACCENT)
+        painter.drawEllipse(badge)
+        draw_wifi_glyph(painter, badge.center() + QPointF(0, 1), 1.0, QColor("#ffffff"))
+        reserved = popup.disconnect.width() + 14 if popup.disconnect.isVisible() else 10
+        text = QRectF(50, 0, self.width() - 50 - reserved, self.height())
         font = QFont(self.font())
-        font.setPointSizeF(10)
+        font.setPixelSize(13)
         font.setWeight(QFont.DemiBold)
         painter.setFont(font)
-        painter.setPen(self.ink)
-        rect = QRectF(42, 0, self.width() - 42, self.height())
-        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
-                         painter.fontMetrics().elidedText(self.name, Qt.ElideRight, int(rect.width())))
+        painter.setPen(popup.ink)
+        painter.drawText(text.adjusted(0, 7, 0, -24), Qt.AlignBottom | Qt.AlignLeft,
+                         painter.fontMetrics().elidedText(self.name, Qt.ElideRight, max(0, int(text.width()))))
+        font.setPixelSize(11)
+        font.setWeight(QFont.Normal)
+        painter.setFont(font)
+        painter.setPen(popup.secondary)
+        painter.drawText(text.adjusted(0, 27, 0, -6), Qt.AlignTop | Qt.AlignLeft,
+                         painter.fontMetrics().elidedText(self.detail, Qt.ElideRight, max(0, int(text.width()))))
 
 
-class WifiRefreshButton(QPushButton):
-    def __init__(self):
-        super().__init__()
-        self.setFixedSize(26, 26)
+class WifiActivityButton(QPushButton):
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+        self.setFixedSize(30, 30)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAccessibleName("Procurar redes")
+        self.setToolTip(self.accessibleName())
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        ink = self.palette().color(QPalette.ButtonText)
-        if self.underMouse() and self.isEnabled():
-            hover = QColor(ink)
-            hover.setAlpha(30)
+        center = QRectF(self.rect()).center()
+        if (self.underMouse() or self.hasFocus()) and self.isEnabled():
             painter.setPen(Qt.NoPen)
-            painter.setBrush(hover)
-            painter.drawRoundedRect(QRectF(self.rect()), 7, 7)
-        painter.setOpacity(1 if self.isEnabled() else 0.4)
-        painter.setPen(QPen(ink, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        c = QRectF(self.rect()).center()
-        painter.drawArc(QRectF(c.x() - 6, c.y() - 6, 12, 12), 60 * 16, 290 * 16)
-        tip = QPointF(c.x() + 3, c.y() - 5.2)
-        head = QPainterPath(QPointF(tip.x() - 3.6, tip.y() - 2.2))
-        head.lineTo(tip)
-        head.lineTo(tip.x() - 1.2, tip.y() + 3.4)
-        painter.drawPath(head)
-
-
-class WifiRadioButton(QPushButton):
-    def __init__(self):
-        super().__init__()
-        self.setFixedSize(38, 24)
-        self.active = False
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        ink = self.palette().color(QPalette.ButtonText)
-        track = QColor(MAC_BLUE) if self.active else QColor(ink)
-        if not self.active:
-            track.setAlpha(70 if self.underMouse() else 50)
-        painter.setOpacity(0.48 if not self.isEnabled() else 0.82 if self.isDown() else 1)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(track)
-        painter.drawRoundedRect(QRectF(2, 3, 34, 18), 9, 9)
-        painter.setBrush(QColor("#ffffff"))
-        painter.drawEllipse(QRectF(19 if self.active else 3.5, 4.5, 15, 15))
-        if self.hasFocus():
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor(MAC_BLUE), 1))
-            painter.drawRoundedRect(QRectF(0.5, 1.5, 37, 21), 10.5, 10.5)
+            painter.setBrush(self.popup.highlight)
+            painter.drawEllipse(center, 14, 14)
+        scanning = self.popup.scanning()
+        painter.setOpacity(1 if self.isEnabled() or scanning else 0.42)
+        paint_bluetooth_activity(painter, center, self.popup.ink, self.popup.activity if scanning else None)
 
 
 class WifiCheckBox(QCheckBox):
@@ -6910,14 +6959,14 @@ class WifiCheckBox(QCheckBox):
         ink = self.palette().color(QPalette.WindowText)
         outline = QColor(ink)
         outline.setAlpha(155 if self.underMouse() else 100)
-        fill = QColor(MAC_BLUE) if self.isChecked() else QColor(ink)
+        fill = QColor(CONTROL_ACCENT) if self.isChecked() else QColor(ink)
         if not self.isChecked():
             fill.setAlpha(26 if self.underMouse() else 14)
         painter.setOpacity(1 if self.isEnabled() else 0.48)
         indicator = QRectF(3, (self.height() - 16) / 2, 16, 16)
         painter.setBrush(fill)
         painter.setPen(Qt.NoPen if self.isChecked() else QPen(outline, 1))
-        painter.drawRoundedRect(indicator, 4, 4)
+        painter.drawRoundedRect(indicator, 5, 5)
         if self.isChecked():
             tick = QPainterPath(QPointF(indicator.left() + 4, indicator.top() + 8))
             tick.lineTo(indicator.left() + 7, indicator.top() + 11)
@@ -6926,26 +6975,11 @@ class WifiCheckBox(QCheckBox):
             painter.drawPath(tick)
         if self.hasFocus():
             painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(QColor("#55aaff"), 1))
+            painter.setPen(QPen(CONTROL_ACCENT, 1))
             painter.drawRoundedRect(indicator.adjusted(-2, -2, 2, 2), 6, 6)
         painter.setPen(ink)
         painter.drawText(QRect(27, 0, max(0, self.width() - 27), self.height()),
                          Qt.AlignLeft | Qt.AlignVCenter, self.text())
-
-
-class WifiSecuritySelector(QPushButton):
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        ink = self.palette().color(QPalette.ButtonText)
-        painter.setOpacity(0.75 if self.isEnabled() else 0.4)
-        painter.setPen(QPen(ink, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        x, y = self.width() - 17, self.height() / 2
-        arrow = QPainterPath(QPointF(x - 4, y - 2))
-        arrow.lineTo(x, y + 2)
-        arrow.lineTo(x + 4, y - 2)
-        painter.drawPath(arrow)
 
 
 def place_connection_popup(popup, bar, align_right, height, width=320):
@@ -6965,679 +6999,6 @@ def place_connection_popup(popup, bar, align_right, height, width=320):
         return QPoint(x, max(area.top(), bar_bottom))
     popup.move(x, above - popup.height())
     return QPoint(x, min(area.bottom() + 1, bar_top) - popup.height())
-
-
-class NetworkPopup(BarPopup):
-    corner_radius = 14
-
-    def __init__(self, bar):
-        super().__init__(bar, Qt.Popup)
-        self.bar = bar
-        self.setWindowTitle("Redes Wi-Fi — Pingo Desk")
-        self.setFixedSize(320, 430)
-        self.connected_ssids = set()
-        self.available_networks = {}
-        self.network_details = {}
-        self.scan_handle = None
-        self.connection_attempt = None
-        self.hidden_join = False
-        self.saved_profiles = {}
-        self.forget_pending = None
-        title = QLabel("Wi-Fi")
-        title.setObjectName("wifiTitle")
-        self.connection = QLabel()
-        self.connection.setTextFormat(Qt.PlainText)
-        self.connection.setWordWrap(True)
-        self.connection.setObjectName("wifiSection")
-        self.connected_row = WifiConnectedRow()
-        self.status = QLabel()
-        self.status.setObjectName("wifiSection")
-        self.refresh = WifiRefreshButton()
-        self.refresh.setAccessibleName("Atualizar redes")
-        self.refresh.setToolTip("Atualizar redes")
-        self.refresh.clicked.connect(self.refresh_networks)
-        self.radio = WifiRadioButton()
-        self.radio_state = None
-        self.radio.clicked.connect(self.toggle_radio)
-        header = QHBoxLayout()
-        header.setSpacing(6)
-        header.addWidget(title, 1)
-        header.addWidget(self.refresh)
-        header.addWidget(self.radio)
-        self.networks = QTreeWidget()
-        self.networks.setColumnCount(1)
-        self.networks.setItemDelegate(WifiNetworkDelegate(self))
-        self.networks.setMouseTracking(True)
-        self.networks.setIndentation(0)
-        self.networks.setHeaderHidden(True)
-        self.networks.setRootIsDecorated(False)
-        self.networks.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.networks.setAccessibleName("Redes Wi-Fi disponíveis")
-        self.networks.currentItemChanged.connect(self.update_join_form)
-        self.networks.itemActivated.connect(self.activate_network)
-        self.join_form = QWidget()
-        form = QVBoxLayout(self.join_form)
-        form.setContentsMargins(0, 0, 0, 0)
-        self.ssid_input = QLineEdit()
-        self.ssid_input.setPlaceholderText("Nome exato da rede (SSID)")
-        self.ssid_input.setAccessibleName("Nome da rede oculta")
-        self.security = WifiSecuritySelector()
-        self.security.setObjectName("wifiSecurity")
-        self.security.setAccessibleName("Segurança da rede oculta")
-        self.security_options = QWidget()
-        security_options = QVBoxLayout(self.security_options)
-        security_options.setContentsMargins(0, 0, 0, 0)
-        security_title = QLabel("Segurança da rede oculta")
-        security_title.setObjectName("wifiPageTitle")
-        security_options.addWidget(security_title)
-        self.security_choice = ("WPA2PSK", "AES")
-        for label, options in (
-            ("WPA2 Personal", ("WPA2PSK", "AES")),
-            ("WPA3 Personal", ("WPA3SAE", "AES")),
-            ("WPA Personal", ("WPAPSK", "TKIP")),
-            ("Rede aberta", ("open", "none")),
-        ):
-            choice = QPushButton(label)
-            choice.setObjectName("wifiSecurityOption")
-            choice.setCheckable(True)
-            choice.setAutoExclusive(True)
-            choice.setChecked(options == self.security_choice)
-            choice.clicked.connect(lambda _checked=False, title=label, value=options:
-                                   self.select_security(title, value))
-            security_options.addWidget(choice)
-        security_options.addStretch()
-        self.security.setText("WPA2 Personal")
-        self.security.clicked.connect(self.open_security_options)
-        self.security_options.hide()
-        self.join_status = QLabel()
-        self.join_status.setObjectName("wifiPageTitle")
-        self.join_status.setWordWrap(True)
-        self.join_status.setTextFormat(Qt.PlainText)
-        self.password = QLineEdit()
-        self.password.setAccessibleName("Senha da rede Wi-Fi")
-        self.password.setPlaceholderText("Senha da rede")
-        self.password.setEchoMode(QLineEdit.Password)
-        self.password.setMaxLength(64)
-        self.password.returnPressed.connect(self.join_network)
-        self.reveal_password = WifiCheckBox("Mostrar senha")
-        self.reveal_password.toggled.connect(
-            lambda checked: self.password.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password)
-        )
-        self.auto_connect = WifiCheckBox("Conectar automaticamente")
-        self.join_button = QPushButton("Conectar")
-        self.join_button.setProperty("wifiAction", "primary")
-        self.join_button.clicked.connect(self.join_network)
-        form.addWidget(self.join_status)
-        form.addWidget(self.ssid_input)
-        form.addWidget(self.security)
-        form.addWidget(self.password)
-        form.addWidget(self.reveal_password)
-        form.addWidget(self.auto_connect)
-        form.addWidget(self.join_button)
-        form.addStretch()
-        self.join_form.hide()
-        self.profile_page = QWidget()
-        profiles = QVBoxLayout(self.profile_page)
-        profiles.setContentsMargins(0, 0, 0, 0)
-        self.profile_status = QLabel("Redes conhecidas")
-        self.profile_status.setObjectName("wifiPageTitle")
-        self.profile_status.setTextFormat(Qt.PlainText)
-        self.profile_status.setWordWrap(True)
-        self.profile_list = QTreeWidget()
-        self.profile_list.setHeaderHidden(True)
-        self.profile_list.setRootIsDecorated(False)
-        self.profile_list.setAccessibleName("Redes Wi-Fi conhecidas")
-        self.profile_list.currentItemChanged.connect(self.select_profile)
-        self.forget = QPushButton("Esquecer rede")
-        self.forget.setProperty("wifiAction", "destructive")
-        self.forget.clicked.connect(self.forget_profile)
-        self.forget.setEnabled(False)
-        profiles.addWidget(self.profile_status)
-        profiles.addWidget(self.profile_list, 1)
-        profiles.addWidget(self.forget)
-        self.profile_page.hide()
-        def rule():
-            line = QWidget()
-            line.setObjectName("wifiRule")
-            line.setFixedHeight(1)
-            line.setAttribute(Qt.WA_StyledBackground)
-            return line
-
-        self.hidden_network = QPushButton("Entrar em rede oculta…")
-        self.hidden_network.setProperty("wifiAction", "menu")
-        self.hidden_network.clicked.connect(self.open_hidden_network)
-        self.known_networks = QPushButton("Redes conhecidas…")
-        self.known_networks.setProperty("wifiAction", "menu")
-        self.known_networks.clicked.connect(self.open_profiles)
-        self.network_actions = QWidget()
-        actions = QVBoxLayout(self.network_actions)
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(0)
-        actions.addWidget(rule())
-        actions.addSpacing(4)
-        actions.addWidget(self.hidden_network)
-        actions.addWidget(self.known_networks)
-        self.back = QPushButton("‹  Voltar às redes")
-        self.back.setProperty("wifiAction", "menu")
-        self.back.clicked.connect(self.back_from_page)
-        self.back.hide()
-        self.disconnect = QPushButton("Desconectar")
-        self.disconnect.setProperty("wifiAction", "link")
-        self.disconnect.setCursor(Qt.PointingHandCursor)
-        self.disconnect.clicked.connect(self.disconnect_wifi)
-        self.disconnect.hide()
-        manage = QPushButton("Configurações de Wi-Fi…")
-        manage.setProperty("wifiAction", "menu")
-        manage.clicked.connect(self.open_system_connections)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 8)
-        layout.setSpacing(6)
-        header.setContentsMargins(4, 0, 0, 0)
-        layout.addLayout(header)
-        self.current_connection = QWidget()
-        current = QVBoxLayout(self.current_connection)
-        current.setContentsMargins(0, 0, 0, 0)
-        current.setSpacing(2)
-        caption = QHBoxLayout()
-        caption.setContentsMargins(0, 0, 0, 0)
-        caption.addWidget(self.connection, 1)
-        caption.addWidget(self.disconnect)
-        current.addWidget(rule())
-        current.addLayout(caption)
-        current.addWidget(self.connected_row)
-        layout.addWidget(self.current_connection)
-        layout.addWidget(self.status)
-        layout.addWidget(self.networks, 1)
-        layout.addWidget(self.join_form, 1)
-        layout.addWidget(self.security_options, 1)
-        layout.addWidget(self.profile_page, 1)
-        layout.addWidget(self.network_actions)
-        footer = QVBoxLayout()
-        footer.setSpacing(0)
-        footer.addWidget(rule())
-        footer.addSpacing(4)
-        footer.addWidget(self.back)
-        footer.addWidget(manage)
-        layout.addLayout(footer)
-        self.scan = QProcess(self)
-        self.scan.finished.connect(self.show_networks)
-        self.scan.errorOccurred.connect(self.scan_failed)
-        self.scan_wait = QTimer(self, singleShot=True, interval=4000, timeout=self.read_wifi_scan)
-        self.connection_timer = QTimer(self, interval=1000, timeout=self.check_connection)
-        self.command = QProcess(self)
-        self.command.finished.connect(self.disconnect_finished)
-        self.command.errorOccurred.connect(self.disconnect_failed)
-        QApplication.instance().aboutToQuit.connect(self.release_wifi_scan)
-        QApplication.instance().aboutToQuit.connect(self.close_connection_attempt)
-        self.set_connected_networks(set())
-
-    def apply_surface(self, surface):
-        super().apply_surface(surface)
-        _, _, border, foreground, rail, _ = POPUP_COLORS[surface]
-        light = surface_uses_dark_ink(surface)
-        button_fill, button_hover, button_pressed = panel_control_colors(light)
-        danger = "#a52532" if light else "#ff9aa2"
-        disabled_ink = "#676b73" if light else "#b1b4bd"
-        caption_ink = QColor(foreground)
-        caption_ink.setAlpha(140)
-        caption = f"rgba({caption_ink.red()}, {caption_ink.green()}, {caption_ink.blue()}, 140)"
-        rule_ink = f"rgba({caption_ink.red()}, {caption_ink.green()}, {caption_ink.blue()}, 45)"
-        for widget in (self.radio, self.refresh):
-            palette = widget.palette()
-            palette.setColor(QPalette.ButtonText, QColor(foreground))
-            widget.setPalette(palette)
-        self.connected_row.ink = QColor(foreground)
-        self.connected_row.update()
-        self.setStyleSheet(f"""
-            QLabel, QTreeWidget, QPushButton, QCheckBox, QLineEdit {{ color: {foreground}; font-size: 10pt; }}
-            QLabel#wifiTitle {{ font-size: 11pt; font-weight: 600; }}
-            QLabel#wifiPageTitle {{ font-size: 10.5pt; font-weight: 600; padding: 4px 4px; }}
-            QLabel#wifiSection {{ font-size: 8.5pt; font-weight: 600; color: {caption}; padding: 6px 4px 2px 4px; }}
-            QWidget#wifiRule {{ background: {rule_ink}; margin: 0 4px; }}
-            QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
-            QTreeWidget::item {{ padding: 7px 6px; border-radius: 6px; }}
-            QTreeWidget::item:hover, QTreeWidget::item:selected {{
-                background: {button_hover}; color: {foreground};
-            }}
-            {panel_scrollbar_style(light)}
-            QLineEdit {{
-                background: {button_fill}; border: 1px solid {border}; border-radius: 7px; padding: 6px 9px;
-                selection-color: white; selection-background-color: {MAC_BLUE};
-            }}
-            QLineEdit:focus {{ border-color: {MAC_BLUE}; }}
-            QPushButton {{ background: {button_fill}; border: 1px solid transparent;
-                           border-radius: 7px; padding: 5px 11px; min-height: 17px; }}
-            QPushButton[wifiAction="quiet"] {{ background: transparent; }}
-            QPushButton[wifiAction="menu"] {{
-                background: transparent; text-align: left; padding: 6px 8px; border-radius: 6px;
-            }}
-            QPushButton[wifiAction="link"] {{
-                background: transparent; color: {caption}; font-size: 8.5pt; padding: 2px 4px;
-            }}
-            QPushButton[wifiAction="link"]:hover {{ color: {danger}; background: transparent; }}
-            QPushButton[wifiAction="destructive"] {{ color: {danger}; }}
-            QPushButton:hover, QPushButton[wifiAction="quiet"]:hover,
-            QPushButton[wifiAction="menu"]:hover {{ background: {button_hover}; }}
-            QPushButton:pressed, QPushButton[wifiAction="quiet"]:pressed,
-            QPushButton[wifiAction="menu"]:pressed {{ background: {button_pressed}; }}
-            QPushButton[wifiAction="primary"] {{
-                color: white; background: {MAC_BLUE}; font-weight: 600;
-            }}
-            QPushButton[wifiAction="primary"]:hover {{ background: #3396ff; }}
-            QPushButton[wifiAction="primary"]:pressed {{ background: #0062cc; }}
-            QPushButton:focus {{ border-color: {MAC_BLUE}; }}
-            QPushButton#wifiSecurity, QPushButton#wifiSecurityOption {{ text-align: left; }}
-            QPushButton#wifiSecurity {{ padding-right: 30px; }}
-            QPushButton#wifiSecurityOption:checked {{ color: white; background: {MAC_BLUE}; }}
-            QPushButton:disabled, QPushButton[wifiAction="primary"]:disabled {{
-                color: {disabled_ink}; background: {button_fill};
-            }}
-        """)
-
-    def toggle(self, *, align_right):
-        if self.isVisible():
-            self.close()
-            return
-        place_connection_popup(self, self.bar, align_right, 430)
-        if not self.connection_attempt:
-            self.show_network_list()
-        self.update_radio()
-        if self.radio_state is not False:
-            # Use the Windows WLAN cache before the first paint, then run a fresh scan.
-            details = available_wifi_details()
-            if details:
-                self.network_details = details
-                self.available_networks = {name: entry[5] for name, entry in details.items()}
-            self.render_networks()
-        self.show()
-        self.bar.refresh_status()
-        if self.radio_state is not False:
-            self.refresh_networks()
-
-    def update_radio(self):
-        self.radio_state, _ = wifi_radio_state()
-        self.radio.setEnabled(self.radio_state is not None)
-        self.radio.active = bool(self.radio_state)
-        self.radio.update()
-        action = "Desligar Wi-Fi" if self.radio_state else "Ligar Wi-Fi"
-        self.radio.setAccessibleName(action)
-        self.radio.setToolTip(action)
-        if self.radio_state is False:
-            self.available_networks.clear()
-            self.networks.clear()
-            self.set_connected_networks(set())
-            self.status.setText("Wi-Fi desligado")
-        self.refresh.setEnabled(self.radio_state is not False)
-        self.hidden_network.setEnabled(self.radio_state is not False)
-
-    def toggle_radio(self):
-        if self.radio_state is None:
-            return
-        enable = not self.radio_state
-        _, changed = wifi_radio_state(enable)
-        self.update_radio()
-        self.bar.refresh_status()
-        if not changed or self.radio_state != enable:
-            self.status.setText("O Windows não alterou o estado do Wi-Fi.")
-        elif enable:
-            self.refresh_networks()
-        else:
-            self.release_wifi_scan()
-
-    def refresh_networks(self):
-        if self.scan_handle or self.scan.state() != QProcess.NotRunning:
-            return
-        self.refresh.setEnabled(False)
-        if not self.networks.topLevelItemCount():
-            self.status.setText("Buscando redes próximas…")
-        self.scan_handle = request_wifi_scan()
-        if self.scan_handle:
-            self.scan_wait.start()
-        else:
-            self.read_wifi_scan()
-
-    def read_wifi_scan(self):
-        self.release_wifi_scan()
-        self.scan.start("netsh.exe", ["wlan", "show", "networks", "mode=bssid"])
-
-    def release_wifi_scan(self):
-        self.scan_wait.stop()
-        if self.scan_handle:
-            wlanapi.WlanCloseHandle(self.scan_handle, None)
-            self.scan_handle = None
-
-    def hideEvent(self, event):
-        self.release_wifi_scan()
-        self.refresh.setEnabled(True)
-        self.password.clear()
-        self.reveal_password.setChecked(False)
-        super().hideEvent(event)
-
-    def show_networks(self, exit_code, exit_status):
-        if self.radio_state is False:
-            self.scan.readAllStandardOutput()
-            return
-        self.refresh.setEnabled(True)
-        output = bytes(self.scan.readAllStandardOutput())
-        if exit_code or exit_status != QProcess.NormalExit:
-            self.scan_failed()
-            return
-        try:
-            decoded = output.decode("utf-8")
-        except UnicodeDecodeError:
-            decoded = output.decode("oem", errors="replace")
-        rows = re.split(r"(?m)^[ \t]*SSID[ \t]+\d+[ \t]*:[ \t]*", decoded)[1:]
-        networks = {}
-        for row in rows:
-            name, _, details = row.partition("\n")
-            name = name.strip()
-            signals = re.findall(r"(?m):[ \t]*(\d{1,3})%[ \t]*\r?$", details)
-            level = max(map(int, signals), default=-1)
-            networks[name] = max(level, networks.get(name, -1))
-        self.available_networks = networks
-        self.network_details = available_wifi_details()
-        for name, details in self.network_details.items():
-            self.available_networks.setdefault(name, details[5])
-        self.render_networks()
-        if self.selected_network() is not None and not self.connection_attempt and not self.password.text():
-            self.update_join_form()
-
-    def set_connected_networks(self, names):
-        changed = names != self.connected_ssids
-        self.connected_ssids = names
-        current = ", ".join(sorted(names))
-        self.connection.setText("Rede conectada" if current else "Wi-Fi desconectado")
-        self.connected_row.name = current
-        self.connected_row.setVisible(bool(current))
-        self.connected_row.update()
-        self.disconnect.setVisible(len(names) == 1)
-        if self.connection_attempt and self.connection_attempt[2] in names:
-            self.finish_connection(True)
-        if changed and not self.scan_handle and self.scan.state() == QProcess.NotRunning:
-            self.render_networks()
-
-    def render_networks(self):
-        current = self.selected_network()
-        with QSignalBlocker(self.networks):
-            self.networks.clear()
-            for name, level in sorted(self.available_networks.items(), key=lambda item: -item[1]):
-                if name in self.connected_ssids:
-                    continue
-                item = QTreeWidgetItem(self.networks, [name or "Rede oculta"])
-                item.setData(0, Qt.UserRole, name)
-                details = self.network_details.get(name)
-                item.setData(0, Qt.UserRole + 1, bool(details and details[6]))
-                item.setData(0, Qt.UserRole + 2, level)
-                if level >= 0:
-                    item.setToolTip(0, f"Sinal: {level}%")
-                if name == current:
-                    self.networks.setCurrentItem(item)
-        if self.selected_network() != current:
-            self.update_join_form()
-        self.status.setText("Outras redes" if self.networks.topLevelItemCount()
-                            else "Nenhuma outra rede detectada")
-
-    def selected_network(self):
-        item = self.networks.currentItem()
-        return item.data(0, Qt.UserRole) if item is not None else None
-
-    def join_options(self):
-        if self.hidden_join:
-            return (None, *self.security_choice)
-        details = self.network_details.get(self.selected_network())
-        if details is None:
-            return None
-        _, _, profile, auth, cipher, _, secured = details
-        if profile:
-            return profile, None, None
-        if not secured and auth == 1:
-            return None, "open", "none"
-        authentication = {4: "WPAPSK", 7: "WPA2PSK", 9: "WPA3SAE"}.get(auth)
-        encryption = {2: "TKIP", 4: "AES"}.get(cipher)
-        if authentication and encryption:
-            return None, authentication, encryption
-        return None
-
-    def update_join_form(self, *_args):
-        if self.connection_attempt:
-            return
-        name = self.selected_network()
-        if not self.hidden_join and name is None:
-            self.show_network_list()
-            return
-        if not self.hidden_join and name == "":
-            self.open_hidden_network()
-            return
-        self.show_page(self.join_form)
-        self.ssid_input.setVisible(self.hidden_join)
-        self.security.setVisible(self.hidden_join)
-        self.password.clear()
-        self.reveal_password.setChecked(False)
-        options = self.join_options()
-        needs_password = bool(options and options[1] not in (None, "open"))
-        self.password.setVisible(needs_password)
-        self.reveal_password.setVisible(needs_password)
-        self.auto_connect.setVisible(bool(options and not options[0]))
-        self.join_button.setText("Conectar" if options else "Abrir no Windows")
-        self.join_status.setText(("Conectar a uma rede oculta" if self.hidden_join else name) if options
-                                 else "Esta rede precisa dos controles de Wi-Fi do Windows.")
-
-    def show_page(self, page):
-        listing = page is None
-        for widget in (self.networks, self.status, self.current_connection,
-                       self.network_actions, self.refresh, self.radio):
-            widget.setVisible(listing)
-        self.join_form.setVisible(page is self.join_form)
-        self.security_options.setVisible(page is self.security_options)
-        self.profile_page.setVisible(page is self.profile_page)
-        self.back.setVisible(not listing)
-        self.back.setText("‹  Voltar" if page is self.security_options else "‹  Voltar às redes")
-
-    def back_from_page(self):
-        if self.security_options.isVisible():
-            self.show_page(self.join_form)
-            self.security.setFocus()
-        else:
-            self.show_network_list()
-
-    def open_security_options(self):
-        self.show_page(self.security_options)
-        for choice in self.security_options.findChildren(QPushButton):
-            if choice.isChecked():
-                choice.setFocus()
-                break
-
-    def select_security(self, label, value):
-        self.security_choice = value
-        self.security.setText(label)
-        self.update_join_form()
-        self.security.setFocus()
-
-    def show_network_list(self):
-        self.hidden_join = False
-        self.password.clear()
-        self.ssid_input.clear()
-        self.forget_pending = None
-        with QSignalBlocker(self.networks):
-            self.networks.setCurrentItem(None)
-        self.show_page(None)
-
-    def open_hidden_network(self):
-        self.hidden_join = True
-        self.ssid_input.clear()
-        self.auto_connect.setChecked(False)
-        self.update_join_form()
-        self.ssid_input.setFocus()
-
-    def open_profiles(self):
-        self.saved_profiles = saved_wifi_profiles()
-        self.profile_list.clear()
-        for name in sorted(self.saved_profiles, key=str.casefold):
-            QTreeWidgetItem(self.profile_list, [name])
-        self.select_profile()
-        self.show_page(self.profile_page)
-        self.profile_list.setFocus()
-
-    def select_profile(self, *_args):
-        item = self.profile_list.currentItem()
-        self.forget_pending = None
-        self.forget.setText("Esquecer rede")
-        managed = item is not None and all(self.saved_profiles.get(item.text(0), {}).values())
-        self.forget.setEnabled(item is not None and not managed)
-        self.profile_status.setText("Perfil gerenciado pela organização." if managed else
-                                    "Redes conhecidas" if self.saved_profiles else "Nenhuma rede salva.")
-
-    def forget_profile(self):
-        item = self.profile_list.currentItem()
-        if item is None:
-            return
-        name = item.text(0)
-        if self.forget_pending != name:
-            self.forget_pending = name
-            self.forget.setText("Confirmar remoção")
-            self.profile_status.setText(f"Esquecer “{name}”? O Windows pode pedir a senha novamente.")
-            return
-        handle = open_wlan()
-        if not handle:
-            self.profile_status.setText("O serviço de Wi-Fi está indisponível.")
-            return
-        errors = []
-        try:
-            for guid, managed in self.saved_profiles.get(name, {}).items():
-                if not managed:
-                    errors.append(wlanapi.WlanDeleteProfile(handle, guid, name, None))
-        finally:
-            wlanapi.WlanCloseHandle(handle, None)
-        self.open_profiles()
-        self.network_details = available_wifi_details()
-        self.profile_status.setText("O Windows não removeu todos os perfis." if any(errors)
-                                    else f"Rede esquecida: {name}")
-
-    def activate_network(self, *_args):
-        if self.password.isVisible():
-            self.password.setFocus()
-        else:
-            self.join_network()
-
-    def join_network(self):
-        name = self.ssid_input.text() if self.hidden_join else self.selected_network()
-        if self.connection_attempt or name is None:
-            return
-        options = self.join_options()
-        if options is None:
-            self.open_system_connections()
-            return
-        saved_profile, auth, cipher = options
-        if self.hidden_join and not 1 <= len(name.encode("utf-8")) <= 32:
-            self.join_status.setText("Digite o nome exato da rede, com até 32 bytes.")
-            self.ssid_input.setFocus()
-            return
-        password = self.password.text()
-        if auth not in (None, "open") and not (
-            8 <= len(password.encode("utf-8")) <= 63
-            or (auth != "WPA3SAE" and re.fullmatch(r"[0-9a-fA-F]{64}", password))
-        ):
-            self.join_status.setText("Digite uma senha válida de 8 a 63 bytes.")
-            self.password.setFocus()
-            return
-        handle = open_wlan()
-        if not handle:
-            self.join_status.setText("O serviço de Wi-Fi do Windows está indisponível.")
-            return
-        if self.hidden_join:
-            interfaces = wlan_interfaces(handle)
-            if not interfaces:
-                wlanapi.WlanCloseHandle(handle, None)
-                self.join_status.setText("Nenhum adaptador Wi-Fi encontrado.")
-                return
-            guid, ssid = interfaces[0], name.encode("utf-8")
-        else:
-            guid, ssid, *_ = self.network_details[name]
-        save_profile = not saved_profile and self.auto_connect.isChecked()
-        profile = saved_profile or temporary_wifi_profile(
-            name, ssid, auth, cipher, password, save_profile, hidden=self.hidden_join
-        )
-        params = WlanConnectionParameters(0 if saved_profile else 1, profile, None, None, 1, 0)
-        result = wlanapi.WlanConnect(handle, guid, ctypes.byref(params), None)
-        self.password.clear()
-        if result:
-            wlanapi.WlanCloseHandle(handle, None)
-            self.join_status.setText(f"O Windows rejeitou a solicitação de conexão ({result}).")
-            return
-        self.connection_attempt = (handle, guid, name, save_profile, time.monotonic() + 22)
-        self.join_status.setText(f"Conectando a {name}…")
-        self.join_button.setEnabled(False)
-        self.disconnect.setEnabled(False)
-        self.networks.setEnabled(False)
-        self.back.setEnabled(False)
-        self.ssid_input.setEnabled(False)
-        self.security.setEnabled(False)
-        self.password.setEnabled(False)
-        self.auto_connect.setEnabled(False)
-        self.connection_timer.start()
-
-    def check_connection(self):
-        if time.monotonic() >= self.connection_attempt[4]:
-            self.finish_connection(False)
-        else:
-            self.bar.refresh_status()
-
-    def finish_connection(self, connected):
-        handle, guid, name, save_profile, _ = self.connection_attempt
-        save_error = 0
-        if connected and save_profile:
-            save_error = wlanapi.WlanSaveTemporaryProfile(handle, guid, name, None, 2 | 0x20000, False, None)
-        self.close_connection_attempt()
-        self.join_button.setEnabled(True)
-        self.disconnect.setEnabled(True)
-        self.networks.setEnabled(True)
-        self.back.setEnabled(True)
-        self.ssid_input.setEnabled(True)
-        self.security.setEnabled(True)
-        self.password.setEnabled(True)
-        self.auto_connect.setEnabled(True)
-        if connected:
-            self.show_network_list()
-            if save_error:
-                self.connection.setText("Rede conectada · conexão automática não salva")
-            return
-        self.join_status.setText("Não foi possível conectar. Confira a senha ou tente novamente.")
-
-    def close_connection_attempt(self):
-        if self.connection_attempt:
-            self.connection_timer.stop()
-            wlanapi.WlanCloseHandle(self.connection_attempt[0], None)
-            self.connection_attempt = None
-
-    def disconnect_wifi(self):
-        if self.command.state() != QProcess.NotRunning:
-            return
-        self.disconnect.setEnabled(False)
-        self.command.start("netsh.exe", ["wlan", "disconnect"])
-
-    def disconnect_finished(self, exit_code, exit_status):
-        self.disconnect.setEnabled(True)
-        if exit_code or exit_status != QProcess.NormalExit:
-            self.disconnect_failed()
-            return
-        self.bar.refresh_status()
-
-    def disconnect_failed(self, *_args):
-        self.disconnect.setEnabled(True)
-        self.status.setText("Não foi possível desconectar o Wi-Fi")
-
-    def scan_failed(self, *_args):
-        if self.radio_state is False:
-            return
-        self.refresh.setEnabled(True)
-        self.status.setText("Não foi possível listar as redes Wi-Fi")
-
-    def open_system_connections(self):
-        self.close()
-        try:
-            os.startfile("ms-availablenetworks:")
-        except OSError as error:
-            log(f"não foi possível abrir as conexões disponíveis: {error}")
 
 
 class ProcessEntry(ctypes.Structure):
@@ -7809,6 +7170,8 @@ class PeripheralBattery(QWidget):
         super().__init__()
         self.icon = QLabel()
         self.level = StatusPercent()
+        # Mesmo alinhamento do percentual da bateria do computador.
+        self.level.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
@@ -7818,9 +7181,12 @@ class PeripheralBattery(QWidget):
 
     def display(self, name, kind, percent, light):
         ink = QColor("#252a32" if light else "#ffffff")
-        low = "#ae252d" if light else "#ffaaaa"
-        self.level.setStyleSheet(f"color: {low};" if percent <= 20 else "")
-        self.level.graphicsEffect().setColor(QColor(0, 0, 0, 45 if light else 230))
+        # Tipografia, cor de alerta e sombra iguais às da bateria do computador.
+        low = "#a82731" if light else "#ff918b"
+        style = "font-weight: 500;" + (f" color: {low};" if percent <= 20 else "")
+        if self.level.styleSheet() != style:
+            self.level.setStyleSheet(style)
+        self.level.graphicsEffect().setColor(QColor(0, 0, 0, 45 if light else 200))
         self.level.setText(f"{percent}%")
         self.setToolTip(f"{name} · {percent}%")
         self.setAccessibleName(f"{name}, bateria {percent}%")
@@ -8297,6 +7663,15 @@ def notification_state():
     return state.value
 
 
+def play_volume_feedback():
+    """O mesmo "ding" que o Windows toca ao mudar o volume: mostra a altura escolhida."""
+    try:
+        import winsound
+        winsound.PlaySound(".Default", winsound.SND_ALIAS | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+    except (ImportError, RuntimeError):
+        pass
+
+
 def play_notification_sound():
     try:
         import winsound
@@ -8305,6 +7680,9 @@ def play_notification_sound():
         pass
 
 
+APPOINTMENT_REPEAT_CHOICES = (("", "Não repetir"), ("daily", "Repetir todo dia"),
+                              ("weekdays", "Repetir nos dias úteis"), ("weekly", "Repetir toda semana"),
+                              ("monthly", "Repetir todo mês"))
 APPOINTMENT_REPEATS = (("", "Não repete"), ("daily", "Todo dia"), ("weekdays", "Dias úteis"),
                        ("weekly", "Toda semana"), ("monthly", "Todo mês"))
 
@@ -8420,6 +7798,24 @@ class Agenda(QObject):
                 self.changed.emit()
                 return
 
+    def reopen(self, entry_id):
+        """Desfaz "concluir" feito pelo calendário."""
+        for entry in self.entries:
+            if entry["id"] == entry_id:
+                entry["done"] = ""
+                self.save()
+                self.changed.emit()
+                return
+
+    def restore(self, entry):
+        """Desfazer exclusão: o compromisso volta exatamente como era."""
+        if any(item["id"] == entry["id"] for item in self.entries):
+            return
+        self.entries.append(dict(entry))
+        self.entries.sort(key=self.sort_key)
+        self.save()
+        self.changed.emit()
+
     def snooze(self, entry_id, when):
         """Adiar: o aviso volta em "when" (QDateTime), sem mudar o compromisso."""
         for entry in self.entries:
@@ -8512,6 +7908,57 @@ class NotesButton(TopStatusButton):
         for y, right in ((7, 13), (10, 13), (13, 10.5)):
             painter.drawLine(QPointF(7, y), QPointF(right, y))
         if self.pending:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(ink)
+            painter.drawEllipse(QPointF(16, 3.4), 2.4, 2.4)
+        painter.end()
+        self.setIcon(status_icon_with_shadow(pixmap))
+
+
+class DownloadsButton(TopStatusButton):
+    """Indicador de downloads: seta para a bandeja. Durante um download, uma linha
+    de progresso sob a bandeja; com vídeo novo ainda não visto, um ponto."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Baixar vídeos")
+        self.setToolTip("Baixar vídeos")
+        self.progress = None
+        self.unseen = False
+
+    def set_state(self, progress, unseen):
+        progress = None if progress is None else max(0.0, min(1.0, progress))
+        if progress is not None and self.progress is not None and abs(progress - self.progress) < 0.02:
+            return
+        if (progress, unseen) != (self.progress, self.unseen):
+            self.progress, self.unseen = progress, unseen
+            self.refresh_icon()
+
+    def refresh_icon(self):
+        pixmap, painter = status_glyph_canvas(self, 20, 20)
+        ink = status_ink(self)
+        painter.setPen(QPen(ink, 1.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawLine(QPointF(10, 3.2), QPointF(10, 11.6))
+        arrow = QPainterPath(QPointF(6.4, 8.3))
+        arrow.lineTo(10, 11.9)
+        arrow.lineTo(13.6, 8.3)
+        painter.drawPath(arrow)
+        tray = QPainterPath(QPointF(3.6, 12.4))
+        tray.lineTo(3.6, 14.6)
+        tray.quadTo(3.6, 16.6, 5.6, 16.6)
+        tray.lineTo(14.4, 16.6)
+        tray.quadTo(16.4, 16.6, 16.4, 14.6)
+        tray.lineTo(16.4, 12.4)
+        painter.drawPath(tray)
+        if self.progress is not None:
+            track = QColor(ink)
+            track.setAlpha(70)
+            painter.setPen(QPen(track, 1.6, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(5.2, 19), QPointF(14.8, 19))
+            painter.setPen(QPen(ink, 1.6, Qt.SolidLine, Qt.RoundCap))
+            painter.drawLine(QPointF(5.2, 19), QPointF(5.2 + 9.6 * max(self.progress, 0.04), 19))
+        elif self.unseen:
             painter.setPen(Qt.NoPen)
             painter.setBrush(ink)
             painter.drawEllipse(QPointF(16, 3.4), 2.4, 2.4)
@@ -8814,7 +8261,11 @@ class BluetoothDeviceDelegate(QStyledItemDelegate):
         self.popup = popup
 
     def sizeHint(self, option, index):
-        return QSize(0, 28 if index.data(Qt.UserRole) is None else 44)
+        return QSize(0, 30 if index.data(Qt.UserRole) is None else 50)
+
+    @staticmethod
+    def pill_rect(rect):
+        return QRectF(rect.right() - 70, rect.center().y() - 13, 62, 26)
 
     def paint(self, painter, option, index):
         popup = self.popup
@@ -8825,11 +8276,14 @@ class BluetoothDeviceDelegate(QStyledItemDelegate):
         device = index.data(Qt.UserRole)
         font = QFont(option.font)
         if device is None:
-            font.setPixelSize(12)
-            font.setWeight(QFont.Medium)
+            font.setPixelSize(11)
+            font.setWeight(QFont.DemiBold)
             painter.setFont(font)
             painter.setPen(popup.secondary)
-            painter.drawText(rect.adjusted(10, 3, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
+            painter.drawText(rect.adjusted(10, 6, -10, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
+            if name == "Outros dispositivos" and popup.bar.bluetooth_action == "list":
+                paint_bluetooth_activity(painter, QPointF(rect.right() - 15, rect.center().y() + 3),
+                                         popup.secondary, popup.activity)
             painter.restore()
             return
 
@@ -8844,13 +8298,14 @@ class BluetoothDeviceDelegate(QStyledItemDelegate):
             painter.translate(center)
             painter.scale(0.98, 0.98)
             painter.translate(-center)
-        if option.state & (QStyle.State_MouseOver | QStyle.State_Selected):
+        hovered = bool(option.state & (QStyle.State_MouseOver | QStyle.State_Selected))
+        if hovered:
             painter.setPen(Qt.NoPen)
             painter.setBrush(popup.highlight)
-            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 11, 11)
+            painter.drawRoundedRect(rect.adjusted(0, 1, 0, -1), 12, 12)
 
         connected = device["connected"]
-        badge = QRectF(rect.left() + 9, rect.center().y() - 14, 28, 28)
+        badge = QRectF(rect.left() + 9, rect.center().y() - 15, 30, 30)
         painter.setPen(Qt.NoPen)
         painter.setBrush(CONTROL_ACCENT if connected else popup.neutral)
         painter.drawEllipse(badge)
@@ -8860,27 +8315,49 @@ class BluetoothDeviceDelegate(QStyledItemDelegate):
         painter.setPen(Qt.white if connected else popup.ink)
         painter.drawText(badge, Qt.AlignCenter, self.glyphs.get(device.get("kind"), self.glyphs["device"]))
 
-        busy = (popup.bar.bluetooth_action == "pair" and popup.bar.bluetooth_target == device["id"])
+        state = popup.device_state(device)
+        busy = state in ("pairing", "removing")
+        available = not device["paired"] and not connected
+        right = 10
         if busy:
-            paint_bluetooth_activity(painter, QPointF(rect.right() - 15, rect.center().y()),
+            paint_bluetooth_activity(painter, QPointF(rect.right() - 17, rect.center().y()),
                                      popup.secondary, popup.activity)
-        text = rect.adjusted(46, 0, -30 if busy else -9, 0)
+            right = 34
+        elif available:
+            # Ação à vista: um toque pareia, sem selecionar antes.
+            pill = self.pill_rect(rect)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(CONTROL_ACCENT if hovered else popup.neutral)
+            painter.drawRoundedRect(pill, 13, 13)
+            font.setPixelSize(12)
+            font.setWeight(QFont.DemiBold)
+            painter.setFont(font)
+            painter.setPen(Qt.white if hovered else popup.ink)
+            painter.drawText(pill, Qt.AlignCenter, "Tentar" if state == "failed" else "Parear")
+            right = 80
+        elif hovered:
+            painter.setPen(popup.secondary)
+            chevron = QFont("Segoe MDL2 Assets")
+            chevron.setPixelSize(11)
+            painter.setFont(chevron)
+            painter.drawText(QRectF(rect.right() - 30, rect.top(), 20, rect.height()), Qt.AlignCenter, "\ue76c")
+            right = 34
+
+        text = rect.adjusted(50, 0, -right, 0)
         font.setPixelSize(13)
         font.setWeight(QFont.Medium)
         painter.setFont(font)
         painter.setPen(popup.ink)
         shown = painter.fontMetrics().elidedText(name, Qt.ElideRight, max(0, int(text.width())))
-        if not connected:
-            painter.drawText(text, Qt.AlignVCenter | Qt.AlignLeft, shown)
-        else:
-            painter.drawText(text.adjusted(0, 3, 0, -20), Qt.AlignVCenter | Qt.AlignLeft, shown)
-            font.setPixelSize(10)
-            font.setWeight(QFont.Normal)
-            painter.setFont(font)
-            painter.setPen(popup.secondary)
-            percent = device.get("battery")
-            detail = "Conectado" if percent is None else f"Conectado · {percent}%"
-            painter.drawText(text.adjusted(0, 22, 0, -4), Qt.AlignVCenter | Qt.AlignLeft, detail)
+        painter.drawText(text.adjusted(0, 7, 0, -24), Qt.AlignBottom | Qt.AlignLeft, shown)
+
+        detail, color = popup.device_detail(device, state)
+        font.setPixelSize(11)
+        font.setWeight(QFont.Normal)
+        painter.setFont(font)
+        painter.setPen(color)
+        shown = painter.fontMetrics().elidedText(detail, Qt.ElideRight, max(0, int(text.width())))
+        painter.drawText(text.adjusted(0, 27, 0, -6), Qt.AlignTop | Qt.AlignLeft, shown)
         painter.restore()
 
 
@@ -9062,11 +8539,979 @@ class ControlGlassPopup(BarPopup):
             return
         super().closeEvent(event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        # O Windows só aceita o desfoque depois que a janela existe de fato: refaz
+        # logo após aparecer, para o fundo já abrir fosco, sem esperar um clique.
+        for delay in (0, 60, 180):
+            QTimer.singleShot(delay, self, self.sync_frost)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isVisible():
+            self.sync_frost()
+
     def hideEvent(self, event):
         self.transition.stop()
         self.height_motion.stop()
         self.closing = False
         super().hideEvent(event)
+
+
+WIFI_SECURITY = (("WPA2 Personal", ("WPA2PSK", "AES")), ("WPA3 Personal", ("WPA3SAE", "AES")),
+                 ("WPA Personal", ("WPAPSK", "TKIP")), ("Rede aberta", ("open", "none")))
+
+
+class NetworkPopup(ControlGlassPopup):
+    max_height = 520
+    message_time = 5000
+
+    def __init__(self, bar):
+        super().__init__(bar)
+        self.setWindowTitle("Redes Wi-Fi — Pingo Desk")
+        self.setAccessibleName("Redes Wi-Fi")
+        self.connected_ssids = set()
+        self.available_networks = {}
+        self.network_details = {}
+        self.scan_handle = None
+        self.connection_attempt = None
+        self.hidden_join = False
+        self.saved_profiles = {}
+        self.forget_pending = None
+        self.radio_state = None
+        self.failed_network = None
+        self.last_activation = 0.0
+        self.activity = 0.0
+        self.message = ("", "info")
+        self.page = None
+        self.activity_motion = QVariantAnimation(self)
+        self.activity_motion.setStartValue(0.0)
+        self.activity_motion.setEndValue(360.0)
+        self.activity_motion.setDuration(1100)
+        self.activity_motion.setLoopCount(-1)
+        self.activity_motion.valueChanged.connect(self.repaint_activity)
+        self.message_timer = QTimer(self, singleShot=True, interval=self.message_time)
+        self.message_timer.timeout.connect(self.clear_message)
+
+        # ---- cabeçalho
+        title = QLabel("Wi-Fi")
+        title.setObjectName("wifiTitle")
+        self.caption = QLabel()
+        self.caption.setObjectName("wifiCaption")
+        self.caption.setTextFormat(Qt.PlainText)
+        self.refresh = WifiActivityButton(self)
+        self.refresh.clicked.connect(self.refresh_networks)
+        self.radio = BluetoothSwitch(self)
+        self.radio.setCursor(Qt.PointingHandCursor)
+        self.radio.clicked.connect(self.toggle_radio)
+        heading = QVBoxLayout()
+        heading.setSpacing(0)
+        heading.addWidget(title)
+        heading.addWidget(self.caption)
+        self.header = QWidget()
+        header = QHBoxLayout(self.header)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        header.addLayout(heading, 1)
+        header.addWidget(self.refresh)
+        header.addWidget(self.radio)
+        self.scan_bar = BluetoothScanBar(self)
+        self.status = QLabel()
+        self.status.setObjectName("wifiMessage")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.PlainText)
+
+        # ---- rede atual
+        self.connected_row = WifiConnectedRow(self)
+        self.disconnect = QPushButton("Desconectar")
+        self.disconnect.setObjectName("wifiPill")
+        self.disconnect.setCursor(Qt.PointingHandCursor)
+        self.disconnect.setFixedHeight(26)
+        self.disconnect.clicked.connect(self.disconnect_wifi)
+        row = QHBoxLayout(self.connected_row)
+        row.setContentsMargins(0, 0, 8, 0)
+        row.addStretch(1)
+        row.addWidget(self.disconnect)
+        current_label = QLabel("Conectado")
+        current_label.setObjectName("wifiSection")
+        self.current_connection = QWidget()
+        current = QVBoxLayout(self.current_connection)
+        current.setContentsMargins(0, 0, 0, 0)
+        current.setSpacing(0)
+        current.addWidget(current_label)
+        current.addWidget(self.connected_row)
+
+        # ---- lista
+        self.list_label = QLabel("Redes disponíveis")
+        self.list_label.setObjectName("wifiSection")
+        self.networks = QTreeWidget()
+        self.networks.setColumnCount(1)
+        self.networks.setItemDelegate(WifiNetworkDelegate(self))
+        self.networks.setMouseTracking(True)
+        self.networks.setIndentation(0)
+        self.networks.setHeaderHidden(True)
+        self.networks.setRootIsDecorated(False)
+        self.networks.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.networks.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.networks.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.networks.setAccessibleName("Redes Wi-Fi disponíveis")
+        self.networks.viewport().setCursor(Qt.PointingHandCursor)
+        self.networks.viewport().installEventFilter(self)
+        self.networks.itemClicked.connect(self.choose_network)
+        self.networks.itemActivated.connect(self.choose_network)
+
+        # ---- estado vazio: explica e oferece o próximo passo
+        self.placeholder = QWidget()
+        empty = QVBoxLayout(self.placeholder)
+        empty.setContentsMargins(8, 14, 8, 10)
+        empty.setSpacing(6)
+        self.empty_glyph = QLabel("")
+        self.empty_glyph.setObjectName("wifiGlyph")
+        self.empty_glyph.setAlignment(Qt.AlignCenter)
+        self.empty_glyph.setFixedSize(52, 52)
+        self.empty_title = QLabel()
+        self.empty_title.setObjectName("wifiEmptyTitle")
+        self.empty_title.setAlignment(Qt.AlignCenter)
+        self.empty_text = QLabel()
+        self.empty_text.setObjectName("wifiCaption")
+        self.empty_text.setAlignment(Qt.AlignCenter)
+        self.empty_text.setWordWrap(True)
+        self.empty_action = QPushButton()
+        self.empty_action.setObjectName("wifiPrimary")
+        self.empty_action.setCursor(Qt.PointingHandCursor)
+        self.empty_action.setFixedHeight(32)
+        self.empty_action.clicked.connect(self.run_empty_action)
+        self.empty_handler = None
+        empty.addWidget(self.empty_glyph, 0, Qt.AlignHCenter)
+        empty.addSpacing(2)
+        empty.addWidget(self.empty_title)
+        empty.addWidget(self.empty_text)
+        empty.addSpacing(6)
+        empty.addWidget(self.empty_action, 0, Qt.AlignHCenter)
+
+        # ---- páginas (senha, segurança, redes conhecidas) com cabeçalho e voltar
+        self.back = QPushButton("")
+        self.back.setObjectName("wifiBack")
+        self.back.setCursor(Qt.PointingHandCursor)
+        self.back.setFixedSize(30, 30)
+        self.back.setAccessibleName("Voltar")
+        self.back.setToolTip("Voltar")
+        self.back.clicked.connect(self.back_from_page)
+        self.page_title = QLabel()
+        self.page_title.setObjectName("wifiPageTitle")
+        self.page_title.setTextFormat(Qt.PlainText)
+        self.page_caption = QLabel()
+        self.page_caption.setObjectName("wifiCaption")
+        self.page_caption.setTextFormat(Qt.PlainText)
+        self.page_caption.setWordWrap(True)
+        page_heading = QVBoxLayout()
+        page_heading.setSpacing(0)
+        page_heading.addWidget(self.page_title)
+        page_heading.addWidget(self.page_caption)
+        self.page_header = QWidget()
+        page_header = QHBoxLayout(self.page_header)
+        page_header.setContentsMargins(0, 0, 0, 0)
+        page_header.setSpacing(8)
+        page_header.addWidget(self.back, 0, Qt.AlignTop)
+        page_header.addLayout(page_heading, 1)
+
+        self.join_form = QWidget()
+        form = QVBoxLayout(self.join_form)
+        form.setContentsMargins(0, 6, 0, 0)
+        form.setSpacing(8)
+        self.ssid_input = QLineEdit()
+        self.ssid_input.setPlaceholderText("Nome exato da rede (SSID)")
+        self.ssid_input.setAccessibleName("Nome da rede oculta")
+        self.ssid_input.setFixedHeight(34)
+        self.ssid_field = NotesField(self, self.ssid_input, radius=10)
+        self.security = QPushButton()
+        self.security.setObjectName("wifiRow")
+        self.security.setCursor(Qt.PointingHandCursor)
+        self.security.setAccessibleName("Segurança da rede oculta")
+        self.security.clicked.connect(self.open_security_options)
+        self.security_choice = WIFI_SECURITY[0][1]
+        self.security_label = WIFI_SECURITY[0][0]
+        self.password = QLineEdit()
+        self.password.setAccessibleName("Senha da rede Wi-Fi")
+        self.password.setPlaceholderText("Senha")
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.setMaxLength(64)
+        self.password.setFixedHeight(34)
+        self.password.returnPressed.connect(self.join_network)
+        self.password.textEdited.connect(lambda _text: self.set_join_status(""))
+        self.password_field = NotesField(self, self.password, radius=10)
+        self.reveal_password = WifiCheckBox("Mostrar senha")
+        self.reveal_password.toggled.connect(
+            lambda checked: self.password.setEchoMode(QLineEdit.Normal if checked else QLineEdit.Password))
+        self.auto_connect = WifiCheckBox("Conectar automaticamente")
+        self.auto_connect.setChecked(True)
+        self.join_status = QLabel()
+        self.join_status.setObjectName("wifiCaption")
+        self.join_status.setWordWrap(True)
+        self.join_status.setTextFormat(Qt.PlainText)
+        self.join_button = QPushButton("Conectar")
+        self.join_button.setObjectName("wifiPrimary")
+        self.join_button.setCursor(Qt.PointingHandCursor)
+        self.join_button.setFixedHeight(32)
+        self.join_button.clicked.connect(self.join_network)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.join_status, 1)
+        buttons.addWidget(self.join_button, 0, Qt.AlignTop)
+        form.addWidget(self.ssid_field)
+        form.addWidget(self.security)
+        form.addWidget(self.password_field)
+        form.addWidget(self.reveal_password)
+        form.addWidget(self.auto_connect)
+        form.addSpacing(2)
+        form.addLayout(buttons)
+
+        self.security_options = QWidget()
+        options = QVBoxLayout(self.security_options)
+        options.setContentsMargins(0, 6, 0, 0)
+        options.setSpacing(2)
+        self.security_buttons = []
+        for label, value in WIFI_SECURITY:
+            choice = QPushButton(label)
+            choice.setObjectName("wifiOption")
+            choice.setCheckable(True)
+            choice.setAutoExclusive(True)
+            choice.setCursor(Qt.PointingHandCursor)
+            choice.setChecked(value == self.security_choice)
+            choice.clicked.connect(lambda _checked=False, title=label, option=value:
+                                   self.select_security(title, option))
+            options.addWidget(choice)
+            self.security_buttons.append(choice)
+
+        self.profile_page = QWidget()
+        profiles = QVBoxLayout(self.profile_page)
+        profiles.setContentsMargins(0, 6, 0, 0)
+        profiles.setSpacing(6)
+        self.profile_list = QTreeWidget()
+        self.profile_list.setObjectName("wifiProfiles")
+        self.profile_list.setHeaderHidden(True)
+        self.profile_list.setRootIsDecorated(False)
+        self.profile_list.setIndentation(0)
+        self.profile_list.setMouseTracking(True)
+        self.profile_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.profile_list.setAccessibleName("Redes Wi-Fi conhecidas")
+        self.profile_list.currentItemChanged.connect(self.select_profile)
+        self.profile_status = QLabel()
+        self.profile_status.setObjectName("wifiCaption")
+        self.profile_status.setTextFormat(Qt.PlainText)
+        self.profile_status.setWordWrap(True)
+        self.forget = QPushButton("Esquecer")
+        self.forget.setObjectName("wifiDanger")
+        self.forget.setCursor(Qt.PointingHandCursor)
+        self.forget.setFixedHeight(32)
+        self.forget.clicked.connect(self.forget_profile)
+        self.forget.setEnabled(False)
+        forget_row = QHBoxLayout()
+        forget_row.addWidget(self.profile_status, 1)
+        forget_row.addWidget(self.forget, 0, Qt.AlignTop)
+        profiles.addWidget(self.profile_list, 1)
+        profiles.addLayout(forget_row)
+
+        # ---- rodapé
+        self.footer_rule = QWidget()
+        self.footer_rule.setObjectName("wifiRule")
+        self.footer_rule.setFixedHeight(1)
+        self.footer_rule.setAttribute(Qt.WA_StyledBackground)
+        self.known_networks = QPushButton("Redes conhecidas")
+        self.known_networks.clicked.connect(self.open_profiles)
+        self.hidden_network = QPushButton("Entrar em rede oculta")
+        self.hidden_network.clicked.connect(self.open_hidden_network)
+        manage = QPushButton("Configurações de Wi-Fi")
+        manage.clicked.connect(self.open_system_connections)
+        for button in (self.known_networks, self.hidden_network, manage):
+            button.setObjectName("wifiFooter")
+            button.setCursor(Qt.PointingHandCursor)
+        self.network_actions = QWidget()
+        actions = QVBoxLayout(self.network_actions)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(0)
+        actions.addWidget(self.known_networks)
+        actions.addWidget(self.hidden_network)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 16, 22, 22)
+        layout.setSpacing(6)
+        layout.addWidget(self.header)
+        layout.addWidget(self.page_header)
+        layout.addWidget(self.scan_bar)
+        layout.addWidget(self.status)
+        layout.addWidget(self.current_connection)
+        layout.addWidget(self.list_label)
+        layout.addWidget(self.networks, 1)
+        layout.addWidget(self.placeholder)
+        layout.addWidget(self.join_form)
+        layout.addWidget(self.security_options)
+        layout.addWidget(self.profile_page, 1)
+        layout.addStretch(0)
+        layout.addWidget(self.footer_rule)
+        layout.addWidget(self.network_actions)
+        layout.addWidget(manage)
+
+        # Blocos de altura fixa: sobra de altura vai para a lista (ou para o espaço antes do rodapé).
+        for widget in (self.header, self.page_header, self.status, self.current_connection, self.list_label,
+                       self.placeholder, self.join_form, self.security_options, self.network_actions):
+            widget.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        for editor in (self.password, self.ssid_input):
+            editor.setTextMargins(8, 0, 0, 0)
+
+        self.scan = QProcess(self)
+        self.scan.finished.connect(self.show_networks)
+        self.scan.errorOccurred.connect(self.scan_failed)
+        self.scan_wait = QTimer(self, singleShot=True, interval=4000, timeout=self.read_wifi_scan)
+        self.connection_timer = QTimer(self, interval=1000, timeout=self.check_connection)
+        self.command = QProcess(self)
+        self.command.finished.connect(self.disconnect_finished)
+        self.command.errorOccurred.connect(self.disconnect_failed)
+        QApplication.instance().aboutToQuit.connect(self.release_wifi_scan)
+        QApplication.instance().aboutToQuit.connect(self.close_connection_attempt)
+        self.apply_surface(bar.effective_surface())
+        self.set_connected_networks(set())
+        self.show_page(None)
+
+    # ---- aparência
+    def apply_surface(self, surface):
+        light = surface_uses_dark_ink(surface)
+        super().apply_surface(surface)
+        self.alert = QColor("#a82731" if light else "#ff918b")
+        self.success = QColor("#1d7f45" if light else "#7ddc9a")
+        ink, caption = self.ink.name(), self.secondary.name()
+        neutral, highlight = self.neutral.name(QColor.HexArgb), self.highlight.name(QColor.HexArgb)
+        for widget in (self.reveal_password, self.auto_connect):
+            palette = widget.palette()
+            palette.setColor(QPalette.WindowText, self.ink)
+            widget.setPalette(palette)
+        for editor in (self.password, self.ssid_input):
+            palette = editor.palette()
+            placeholder = QColor(self.secondary)
+            placeholder.setAlpha(168)
+            palette.setColor(QPalette.PlaceholderText, placeholder)
+            editor.setPalette(palette)
+        self.setStyleSheet(f"""
+            QLabel, QPushButton, QTreeWidget, QCheckBox {{ color: {ink}; font-size: 13px; }}
+            QLabel#wifiTitle {{ font-size: 17px; font-weight: 600; }}
+            QLabel#wifiPageTitle {{ font-size: 15px; font-weight: 600; }}
+            QLabel#wifiCaption {{ color: {caption}; font-size: 12px; }}
+            QLabel#wifiSection {{ color: {caption}; font-size: 11px; font-weight: 600; padding: 6px 10px 0 10px; }}
+            QLabel#wifiEmptyTitle {{ font-size: 14px; font-weight: 600; }}
+            QLabel#wifiGlyph {{ font-family: "Segoe MDL2 Assets"; font-size: 22px; background: {neutral};
+                border-radius: 26px; }}
+            QLabel#wifiMessage {{ font-size: 12px; padding: 7px 10px; border-radius: 10px; background: {neutral}; }}
+            QWidget#wifiRule {{ background: {self.rim.name(QColor.HexArgb)}; }}
+            QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
+            QTreeWidget#wifiProfiles::item {{ padding: 8px 10px; border-radius: 10px; }}
+            QTreeWidget#wifiProfiles::item:hover {{ background: {highlight}; }}
+            QTreeWidget#wifiProfiles::item:selected {{ background: {CONTROL_ACCENT.name()}; color: white; }}
+            QLineEdit {{ background: transparent; border: 0; color: {ink}; font-size: 13px;
+                selection-color: white; selection-background-color: {CONTROL_ACCENT.name()}; }}
+            QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 11px;
+                padding: 6px 9px; text-align: left; }}
+            QPushButton:hover {{ background: {highlight}; }}
+            QPushButton:focus {{ border-color: {self.rim.name(QColor.HexArgb)}; }}
+            QPushButton:disabled {{ color: {caption}; }}
+            QPushButton#wifiFooter {{ font-size: 12px; }}
+            QPushButton#wifiBack {{ font-family: "Segoe MDL2 Assets"; font-size: 12px; border-radius: 15px;
+                padding: 0; text-align: center; }}
+            QPushButton#wifiPill {{ background: {neutral}; border: 0; border-radius: 13px; font-size: 12px;
+                font-weight: 600; padding: 0 12px; text-align: center; }}
+            QPushButton#wifiPill:hover {{ background: {self.alert.name()}; color: white; }}
+            QPushButton#wifiRow {{ background: {neutral}; border-radius: 10px; padding: 8px 12px; }}
+            QPushButton#wifiRow:hover {{ background: {highlight}; }}
+            QPushButton#wifiOption {{ border-radius: 10px; padding: 8px 12px; }}
+            QPushButton#wifiOption:checked {{ background: {CONTROL_ACCENT.name()}; color: white; }}
+            QPushButton#wifiPrimary {{ background: {CONTROL_ACCENT.name()}; border: 0; border-radius: 10px;
+                color: white; font-size: 12px; font-weight: 600; padding: 0 18px; text-align: center; }}
+            QPushButton#wifiPrimary:hover {{ background: {CONTROL_ACCENT.lighter(112).name()}; }}
+            QPushButton#wifiPrimary:disabled {{ background: {neutral}; color: {caption}; }}
+            QPushButton#wifiDanger {{ background: {neutral}; border: 0; border-radius: 10px;
+                color: {self.alert.name()}; font-size: 12px; font-weight: 600; padding: 0 16px; text-align: center; }}
+            QPushButton#wifiDanger:hover {{ background: {self.alert.name()}; color: white; }}
+            QPushButton#wifiDanger:disabled {{ color: {caption}; }}
+            {panel_scrollbar_style(light)}
+        """)
+        self.show_message()
+
+    def eventFilter(self, watched, event):
+        if watched is self.networks.viewport() and event.type() == QEvent.Leave:
+            watched.update()
+        return super().eventFilter(watched, event)
+
+    # ---- abrir e estado
+    def toggle(self, *, align_right):
+        if self.isVisible() and not self.closing:
+            self.close()
+            return
+        if not self.connection_attempt:
+            self.show_network_list()
+        self.update_radio()
+        if self.radio_state:
+            # Usa o cache do Windows antes da primeira pintura e depois pede uma busca nova.
+            details = available_wifi_details()
+            if details:
+                self.network_details = details
+                self.available_networks = {name: entry[5] for name, entry in details.items()}
+            self.render_networks()
+        self.refresh_view()
+        self.open_at(align_right)
+        self.bar.refresh_status()
+        if self.radio_state:
+            self.refresh_networks()
+
+    def scanning(self):
+        return bool(self.scan_handle) or self.scan.state() != QProcess.NotRunning
+
+    def connecting_to(self):
+        return self.connection_attempt[2] if self.connection_attempt else None
+
+    def network_detail(self, index):
+        name = index.data(Qt.UserRole)
+        if self.connecting_to() == name:
+            return "Conectando…", self.secondary
+        if name == self.failed_network:
+            return "Não conectou · tente de novo", self.alert
+        if index.data(Qt.UserRole + 3):
+            kind = "Salva"
+        elif index.data(Qt.UserRole + 1):
+            kind = "Protegida"
+        else:
+            kind = "Aberta"
+        words = wifi_signal_words(index.data(Qt.UserRole + 2))
+        return kind + (f" · {words}" if words else ""), self.secondary
+
+    def update_radio(self):
+        self.radio_state, _ = wifi_radio_state()
+        self.radio.set_active(bool(self.radio_state))
+        action = "Desligar Wi-Fi" if self.radio_state else "Ligar Wi-Fi"
+        self.radio.setAccessibleName(action)
+        self.radio.setToolTip(action)
+        if self.radio_state is False:
+            self.available_networks.clear()
+            self.networks.clear()
+            self.set_connected_networks(set())
+        self.refresh_view()
+
+    def refresh_view(self):
+        """Cabeçalho, estado vazio e altura conforme rádio, busca, conexão e página."""
+        listing = self.page is None
+        scanning = self.scanning()
+        connected = sorted(self.connected_ssids) if self.radio_state else []
+        count = self.networks.topLevelItemCount()
+        self.radio.setEnabled(self.radio_state is not None and not self.connection_attempt)
+        self.refresh.setVisible(bool(self.radio_state))
+        self.refresh.setEnabled(bool(self.radio_state) and not scanning)
+        if self.connection_attempt:
+            caption = f"Conectando a {self.connection_attempt[2]}…"
+        elif self.radio_state is None:
+            caption = "Indisponível"
+        elif self.radio_state is False:
+            caption = "Desligado"
+        elif scanning:
+            caption = "Procurando redes…"
+        elif connected:
+            caption = f"Conectado a {', '.join(connected)}"
+        else:
+            caption = "Não conectado"
+        self.caption.setText(caption)
+        self.scan_bar.setVisible(listing and scanning and bool(self.radio_state))
+
+        empty = None
+        if self.radio_state is None:
+            empty = ("Wi-Fi indisponível", "O Windows não encontrou um adaptador Wi-Fi ativo.",
+                     "Abrir Configurações", self.open_system_connections)
+        elif self.radio_state is False:
+            empty = ("Wi-Fi desligado", "Ligue para ver as redes por perto e se conectar.",
+                     "Ligar Wi-Fi", self.toggle_radio)
+        elif not count and not scanning and not connected:
+            empty = ("Nenhuma rede encontrada", "Aproxime-se do roteador ou procure de novo.",
+                     "Procurar redes", self.refresh_networks)
+        self.placeholder.setVisible(listing and empty is not None)
+        if empty:
+            title, text, label, handler = empty
+            self.empty_title.setText(title)
+            self.empty_text.setText(text)
+            self.empty_action.setText(label)
+            self.empty_handler = handler
+        self.current_connection.setVisible(listing and bool(connected))
+        show_list = listing and bool(self.radio_state) and empty is None
+        self.networks.setVisible(show_list and count > 0)
+        self.list_label.setVisible(show_list and (count > 0 or scanning))
+        self.list_label.setText("Procurando redes…" if scanning and not count
+                                else "Outras redes" if connected else "Redes disponíveis")
+        self.network_actions.setVisible(listing and bool(self.radio_state))
+        self.update_activity()
+        self.networks.viewport().update()
+        self.resize_to_content()
+
+    def run_empty_action(self):
+        if self.empty_handler is not None:
+            self.empty_handler()
+
+    def desired_height(self):
+        hint = self.layout().sizeHint().height()
+        if self.networks.isHidden():
+            return min(self.max_height, hint)
+        rows = self.networks.topLevelItemCount()
+        return min(self.max_height, hint - self.networks.sizeHint().height() + max(50, rows * 50))
+
+    # ---- animação de atividade
+    def update_activity(self):
+        active = self.isVisible() and (self.scanning() or bool(self.connection_attempt))
+        if active and popup_animations_enabled():
+            if self.activity_motion.state() != QVariantAnimation.Running:
+                self.activity_motion.start()
+        else:
+            self.activity_motion.stop()
+        self.repaint_activity(self.activity if active else 0.0)
+
+    def repaint_activity(self, phase):
+        self.activity = phase
+        self.refresh.update()
+        self.scan_bar.update()
+        self.networks.viewport().update()
+
+    def open_at(self, align_right):
+        super().open_at(align_right)
+        self.update_activity()
+
+    # ---- avisos rápidos
+    def notify(self, text, kind="info"):
+        self.message = (text, kind)
+        self.message_timer.stop()
+        if text:
+            self.message_timer.start()
+        self.show_message()
+        self.resize_to_content()
+
+    def clear_message(self):
+        self.notify("")
+
+    def show_message(self):
+        text, kind = self.message
+        color = {"error": self.alert, "success": self.success}.get(kind, self.ink)
+        self.status.setStyleSheet(f"color: {color.name()};")
+        self.status.setText(text)
+        self.status.setVisible(bool(text) and self.page is None)
+
+    # ---- rádio e busca
+    def toggle_radio(self):
+        if self.radio_state is None or self.connection_attempt:
+            return
+        enable = not self.radio_state
+        _, changed = wifi_radio_state(enable)
+        self.update_radio()
+        self.bar.refresh_status()
+        if not changed or self.radio_state != enable:
+            self.notify("O Windows não alterou o Wi-Fi. Tente pelas Configurações.", "error")
+        elif enable:
+            self.refresh_networks()
+        else:
+            self.release_wifi_scan()
+            self.refresh_view()
+
+    def refresh_networks(self):
+        if self.scanning() or not self.radio_state:
+            return
+        self.failed_network = None
+        self.scan_handle = request_wifi_scan()
+        if self.scan_handle:
+            self.scan_wait.start()
+        else:
+            self.read_wifi_scan()
+        self.refresh_view()
+
+    def read_wifi_scan(self):
+        self.release_wifi_scan()
+        self.scan.start("netsh.exe", ["wlan", "show", "networks", "mode=bssid"])
+
+    def release_wifi_scan(self):
+        self.scan_wait.stop()
+        if self.scan_handle:
+            wlanapi.WlanCloseHandle(self.scan_handle, None)
+            self.scan_handle = None
+
+    def hideEvent(self, event):
+        self.release_wifi_scan()
+        self.activity_motion.stop()
+        self.message_timer.stop()
+        self.message = ("", "info")
+        self.password.clear()
+        self.reveal_password.setChecked(False)
+        super().hideEvent(event)
+
+    def show_networks(self, exit_code, exit_status):
+        output = bytes(self.scan.readAllStandardOutput())
+        if self.radio_state is False:
+            self.refresh_view()
+            return
+        if exit_code or exit_status != QProcess.NormalExit:
+            self.scan_failed()
+            return
+        try:
+            decoded = output.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = output.decode("oem", errors="replace")
+        rows = re.split(r"(?m)^[ \t]*SSID[ \t]+\d+[ \t]*:[ \t]*", decoded)[1:]
+        networks = {}
+        for row in rows:
+            name, _, details = row.partition("\n")
+            name = name.strip()
+            signals = re.findall(r"(?m):[ \t]*(\d{1,3})%[ \t]*\r?$", details)
+            level = max(map(int, signals), default=-1)
+            networks[name] = max(level, networks.get(name, -1))
+        self.available_networks = networks
+        self.network_details = available_wifi_details()
+        for name, details in self.network_details.items():
+            self.available_networks.setdefault(name, details[5])
+        self.render_networks()
+        self.update_connected_detail()
+        self.refresh_view()
+
+    def scan_failed(self, *_args):
+        if self.radio_state is False:
+            return
+        self.notify("Não foi possível listar as redes. Tente de novo.", "error")
+        self.refresh_view()
+
+    # ---- lista
+    def update_connected_detail(self):
+        level = max((self.available_networks.get(name, -1) for name in self.connected_ssids), default=-1)
+        words = wifi_signal_words(level)
+        self.connected_row.detail = "Conectado" + (f" · {words}" if words else "")
+        self.connected_row.update()
+
+    def set_connected_networks(self, names):
+        changed = names != self.connected_ssids
+        self.connected_ssids = names
+        self.connected_row.name = ", ".join(sorted(names))
+        self.disconnect.setVisible(len(names) == 1)
+        self.update_connected_detail()
+        if self.connection_attempt and self.connection_attempt[2] in names:
+            self.finish_connection(True)
+        if changed:
+            if not self.scanning():
+                self.render_networks()
+            self.refresh_view()
+
+    def render_networks(self):
+        current = self.selected_network()
+        with QSignalBlocker(self.networks):
+            self.networks.clear()
+            for name, level in sorted(self.available_networks.items(), key=lambda item: -item[1]):
+                if name in self.connected_ssids:
+                    continue
+                details = self.network_details.get(name)
+                item = QTreeWidgetItem(self.networks, [name or "Rede oculta"])
+                item.setData(0, Qt.UserRole, name)
+                item.setData(0, Qt.UserRole + 1, bool(details and details[6]))
+                item.setData(0, Qt.UserRole + 2, level)
+                item.setData(0, Qt.UserRole + 3, bool(details and details[2]))
+                words = wifi_signal_words(level)
+                item.setData(0, Qt.AccessibleTextRole, (name or "Rede oculta") + (f", {words}" if words else ""))
+                if name == current:
+                    self.networks.setCurrentItem(item)
+        if self.page is self.join_form and not self.hidden_join and self.selected_network() != current:
+            self.show_network_list()
+
+    def selected_network(self):
+        item = self.networks.currentItem()
+        return item.data(0, Qt.UserRole) if item is not None else None
+
+    def join_options(self):
+        if self.hidden_join:
+            return (None, *self.security_choice)
+        details = self.network_details.get(self.selected_network())
+        if details is None:
+            return None
+        _, _, profile, auth, cipher, _, secured = details
+        if profile:
+            return profile, None, None
+        if not secured and auth == 1:
+            return None, "open", "none"
+        authentication = {4: "WPAPSK", 7: "WPA2PSK", 9: "WPA3SAE"}.get(auth)
+        encryption = {2: "TKIP", 4: "AES"}.get(cipher)
+        if authentication and encryption:
+            return None, authentication, encryption
+        return None
+
+    def choose_network(self, item, *_args):
+        """Um clique: redes salvas e abertas conectam na hora; protegidas pedem a senha."""
+        now = time.monotonic()
+        if item is None or self.connection_attempt or now - self.last_activation < 0.4:
+            return
+        self.last_activation = now
+        self.networks.setCurrentItem(item)
+        if item.data(0, Qt.UserRole) == "":
+            self.open_hidden_network()
+            return
+        self.hidden_join = False
+        options = self.join_options()
+        if options is None:
+            self.open_system_connections()
+        elif options[0] or options[1] == "open":
+            self.join_network()
+        else:
+            self.update_join_form()
+            self.password.setFocus()
+
+    # ---- páginas
+    def show_page(self, page):
+        self.page = page
+        listing = page is None
+        self.header.setVisible(listing)
+        self.page_header.setVisible(not listing)
+        self.join_form.setVisible(page is self.join_form)
+        self.security_options.setVisible(page is self.security_options)
+        self.profile_page.setVisible(page is self.profile_page)
+        self.show_message()
+        self.refresh_view()
+
+    def update_join_form(self, *_args):
+        name = self.selected_network()
+        options = self.join_options()
+        needs_password = bool(options and options[1] not in (None, "open"))
+        self.ssid_field.setVisible(self.hidden_join)
+        self.security.setVisible(self.hidden_join)
+        self.security.setText(f"Segurança: {self.security_label}")
+        self.password.clear()
+        self.reveal_password.setChecked(False)
+        self.password_field.setVisible(needs_password)
+        self.reveal_password.setVisible(needs_password)
+        self.auto_connect.setVisible(bool(options and not options[0]))
+        self.join_button.setText("Conectar" if options else "Abrir no Windows")
+        if self.hidden_join:
+            self.page_title.setText("Rede oculta")
+            self.page_caption.setText("Digite o nome e escolha a segurança da rede.")
+        else:
+            self.page_title.setText(name or "Rede")
+            self.page_caption.setText("Digite a senha da rede." if needs_password else
+                                      "Esta rede precisa das configurações do Windows." if not options else
+                                      "Rede aberta, sem senha.")
+        self.show_page(self.join_form)
+        self.set_join_status("")
+
+    def set_join_status(self, text, kind="info"):
+        color = {"error": self.alert, "success": self.success}.get(kind, self.secondary)
+        self.join_status.setStyleSheet(f"color: {color.name()};")
+        self.join_status.setText(text)
+        self.resize_to_content()
+
+    def back_from_page(self):
+        if self.connection_attempt:
+            return
+        if self.page is self.security_options:
+            self.update_join_form()
+            self.security.setFocus()
+        else:
+            self.show_network_list()
+
+    def open_security_options(self):
+        self.page_title.setText("Segurança")
+        self.page_caption.setText("Escolha o tipo de segurança da rede oculta.")
+        self.show_page(self.security_options)
+        for choice in self.security_buttons:
+            if choice.isChecked():
+                choice.setFocus()
+
+    def select_security(self, label, value):
+        self.security_choice = value
+        self.security_label = label
+        self.update_join_form()
+        self.ssid_input.setFocus()
+
+    def show_network_list(self):
+        self.hidden_join = False
+        self.password.clear()
+        self.ssid_input.clear()
+        self.forget_pending = None
+        with QSignalBlocker(self.networks):
+            self.networks.setCurrentItem(None)
+        self.show_page(None)
+
+    def open_hidden_network(self):
+        self.hidden_join = True
+        self.ssid_input.clear()
+        self.auto_connect.setChecked(False)
+        self.update_join_form()
+        self.ssid_input.setFocus()
+
+    def open_profiles(self):
+        self.saved_profiles = saved_wifi_profiles()
+        with QSignalBlocker(self.profile_list):
+            self.profile_list.clear()
+            for name in sorted(self.saved_profiles, key=str.casefold):
+                QTreeWidgetItem(self.profile_list, [name])
+        total = len(self.saved_profiles)
+        self.page_title.setText("Redes conhecidas")
+        self.page_caption.setText("Nenhuma rede salva." if not total else
+                                  "1 rede salva neste PC." if total == 1 else f"{total} redes salvas neste PC.")
+        self.show_page(self.profile_page)
+        self.select_profile()
+        self.profile_list.setFocus()
+
+    def select_profile(self, *_args):
+        item = self.profile_list.currentItem()
+        self.forget_pending = None
+        self.forget.setText("Esquecer")
+        managed = item is not None and all(self.saved_profiles.get(item.text(0), {}).values())
+        self.forget.setEnabled(item is not None and not managed)
+        self.profile_status.setStyleSheet("")
+        self.profile_status.setText("Gerenciada pela organização." if managed else
+                                    "Selecione uma rede para esquecê-la." if item is None else "")
+
+    def forget_profile(self):
+        item = self.profile_list.currentItem()
+        if item is None:
+            return
+        name = item.text(0)
+        if self.forget_pending != name:
+            self.forget_pending = name
+            self.forget.setText("Confirmar")
+            self.profile_status.setStyleSheet(f"color: {self.alert.name()};")
+            self.profile_status.setText(f"Esquecer “{name}”? A senha será pedida de novo.")
+            return
+        handle = open_wlan()
+        if not handle:
+            self.profile_status.setText("O serviço de Wi-Fi está indisponível.")
+            return
+        errors = []
+        try:
+            for guid, managed in self.saved_profiles.get(name, {}).items():
+                if not managed:
+                    errors.append(wlanapi.WlanDeleteProfile(handle, guid, name, None))
+        finally:
+            wlanapi.WlanCloseHandle(handle, None)
+        self.network_details = available_wifi_details()
+        self.open_profiles()
+        if any(errors):
+            self.profile_status.setStyleSheet(f"color: {self.alert.name()};")
+            self.profile_status.setText("O Windows não removeu todos os perfis.")
+        else:
+            self.profile_status.setStyleSheet(f"color: {self.success.name()};")
+            self.profile_status.setText(f"“{name}” esquecida.")
+
+    # ---- conexão
+    def join_network(self):
+        name = self.ssid_input.text().strip() if self.hidden_join else self.selected_network()
+        if self.connection_attempt or name is None:
+            return
+        options = self.join_options()
+        if options is None:
+            self.open_system_connections()
+            return
+        saved_profile, auth, cipher = options
+        if self.hidden_join and not 1 <= len(name.encode("utf-8")) <= 32:
+            self.set_join_status("Digite o nome exato da rede, com até 32 bytes.", "error")
+            self.ssid_input.setFocus()
+            return
+        password = self.password.text()
+        if auth not in (None, "open") and not (
+            8 <= len(password.encode("utf-8")) <= 63
+            or (auth != "WPA3SAE" and re.fullmatch(r"[0-9a-fA-F]{64}", password))
+        ):
+            self.set_join_status("A senha precisa ter de 8 a 63 caracteres.", "error")
+            self.password.setFocus()
+            return
+        handle = open_wlan()
+        if not handle:
+            self.notify("O serviço de Wi-Fi do Windows está indisponível.", "error")
+            return
+        if self.hidden_join:
+            interfaces = wlan_interfaces(handle)
+            if not interfaces:
+                wlanapi.WlanCloseHandle(handle, None)
+                self.set_join_status("Nenhum adaptador Wi-Fi encontrado.", "error")
+                return
+            guid, ssid = interfaces[0], name.encode("utf-8")
+        else:
+            guid, ssid, *_ = self.network_details[name]
+        save_profile = not saved_profile and self.auto_connect.isChecked()
+        profile = saved_profile or temporary_wifi_profile(
+            name, ssid, auth, cipher, password, save_profile, hidden=self.hidden_join
+        )
+        params = WlanConnectionParameters(0 if saved_profile else 1, profile, None, None, 1, 0)
+        result = wlanapi.WlanConnect(handle, guid, ctypes.byref(params), None)
+        self.password.clear()
+        if result:
+            wlanapi.WlanCloseHandle(handle, None)
+            message = f"O Windows recusou a conexão ({result})."
+            if self.page is self.join_form:
+                self.set_join_status(message, "error")
+            else:
+                self.notify(message, "error")
+            return
+        self.failed_network = None
+        self.connection_attempt = (handle, guid, name, save_profile, time.monotonic() + 22)
+        self.set_join_status(f"Conectando a {name}…")
+        self.set_busy(True)
+        self.connection_timer.start()
+        self.refresh_view()
+
+    def set_busy(self, busy):
+        for widget in (self.join_button, self.disconnect, self.back, self.ssid_input, self.security,
+                       self.password, self.auto_connect, self.reveal_password, self.networks):
+            widget.setEnabled(not busy)
+
+    def check_connection(self):
+        if time.monotonic() >= self.connection_attempt[4]:
+            self.finish_connection(False)
+        else:
+            self.bar.refresh_status()
+
+    def finish_connection(self, connected):
+        handle, guid, name, save_profile, _ = self.connection_attempt
+        save_error = 0
+        if connected and save_profile:
+            save_error = wlanapi.WlanSaveTemporaryProfile(handle, guid, name, None, 2 | 0x20000, False, None)
+        self.close_connection_attempt()
+        self.set_busy(False)
+        if connected:
+            self.show_network_list()
+            self.notify(f"Conectado a {name}." + (" A conexão automática não foi salva." if save_error else ""),
+                        "success")
+            return
+        self.failed_network = name
+        if self.page is self.join_form:
+            self.set_join_status("Não foi possível conectar. Confira a senha e tente de novo.", "error")
+            self.password.setFocus()
+        else:
+            self.notify(f"Não foi possível conectar a {name}.", "error")
+        self.refresh_view()
+
+    def close_connection_attempt(self):
+        if self.connection_attempt:
+            self.connection_timer.stop()
+            wlanapi.WlanCloseHandle(self.connection_attempt[0], None)
+            self.connection_attempt = None
+
+    def disconnect_wifi(self):
+        if self.command.state() != QProcess.NotRunning:
+            return
+        self.disconnect.setEnabled(False)
+        self.disconnect.setText("Desconectando…")
+        self.command.start("netsh.exe", ["wlan", "disconnect"])
+
+    def disconnect_finished(self, exit_code, exit_status):
+        self.disconnect.setEnabled(True)
+        self.disconnect.setText("Desconectar")
+        if exit_code or exit_status != QProcess.NormalExit:
+            self.disconnect_failed()
+            return
+        self.bar.refresh_status()
+
+    def disconnect_failed(self, *_args):
+        self.disconnect.setEnabled(True)
+        self.disconnect.setText("Desconectar")
+        self.notify("Não foi possível desconectar o Wi-Fi.", "error")
+
+    def open_system_connections(self):
+        self.close()
+        try:
+            os.startfile("ms-availablenetworks:")
+        except OSError as error:
+            log(f"não foi possível abrir as conexões disponíveis: {error}")
 
 
 START_ACTION_PREFIX = "pingo-action:"
@@ -10363,6 +10808,7 @@ class CalendarNavigationButton(TopStatusButton):
     def paint_content(self, painter):
         center = QRectF(self.rect()).center()
         ink = status_ink(self)
+        painter.setOpacity(1.0 if self.isEnabled() else 0.3)
         painter.setPen(QPen(ink, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         if self.direction:
             x, y, direction = center.x(), center.y(), self.direction
@@ -10382,9 +10828,11 @@ class CalendarPopup(ControlGlassPopup):
     padding = 22
     grid_top = 70
     max_cell = 34
-    entry_row = 24
+    entry_row = 28
     max_entries = 5
+    expanded_entries = 12
     field_height = 32
+    undo_time = 6000
 
     def __init__(self, bar):
         super().__init__(bar)
@@ -10424,6 +10872,10 @@ class CalendarPopup(ControlGlassPopup):
         self.remove_motion.setEasingCurve(QEasingCurve.OutCubic)
         self.remove_motion.valueChanged.connect(self.set_removing_opacity)
         self.remove_motion.finished.connect(self.finish_remove)
+        self.expanded = False
+        self.undo_entry = None
+        self.undo_timer = QTimer(self, singleShot=True, interval=self.undo_time)
+        self.undo_timer.timeout.connect(self.drop_undo)
         self.time_from_text = False
         self.new_entry = QLineEdit()
         self.new_entry.setPlaceholderText("Novo compromisso")
@@ -10455,15 +10907,15 @@ class CalendarPopup(ControlGlassPopup):
         self.all_day.setCursor(Qt.PointingHandCursor)
         self.all_day.toggled.connect(self.all_day_toggled)
         self.repeat = ""
-        self.repeat_button = QPushButton(self)
-        self.repeat_button.setObjectName("agendaChip")
-        self.repeat_button.setCheckable(True)
+        # Lista no padrão do projeto (como Teclado e Energia na Central de Controle).
+        self.repeat_button = ControlSelector("Repetição do compromisso")
+        self.repeat_button.setParent(self)
         self.repeat_button.setFocusPolicy(Qt.NoFocus)
         self.repeat_button.setCursor(Qt.PointingHandCursor)
-        self.repeat_button.setToolTip("Repetir · clique para trocar (botão direito volta)")
-        self.repeat_button.clicked.connect(lambda: self.cycle_repeat(1))
-        self.repeat_button.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.repeat_button.customContextMenuRequested.connect(lambda _pos: self.cycle_repeat(-1))
+        for key, label in APPOINTMENT_REPEAT_CHOICES:
+            self.repeat_button.addItem(label, key)
+        self.repeat_button.activated.connect(
+            lambda index: self.choose_repeat(self.repeat_button.itemData(index)))
         self.set_repeat("")
         self.add_button = QPushButton("Adicionar", self)
         self.add_button.setObjectName("agendaAdd")
@@ -10513,14 +10965,32 @@ class CalendarPopup(ControlGlassPopup):
         palette.setColor(QPalette.PlaceholderText, placeholder)
         self.new_entry.setPalette(palette)
         self.entry_field.update()
+        self.repeat_button.apply_surface(surface)
 
     # ---- compromissos -------------------------------------------------------
     def day_entries(self):
         return self.agenda.on(self.selected)
 
+    def visible_limit(self):
+        return self.expanded_entries if self.expanded else self.max_entries
+
     def entry_rows(self):
+        """Compromissos, a linha "mostrar mais" e a de desfazer."""
         count = len(self.day_entries())
-        return min(count, self.max_entries) + (1 if count > self.max_entries else 0)
+        rows = min(count, self.visible_limit()) + (1 if count > self.visible_limit() else 0)
+        return rows + (1 if self.undo_entry is not None else 0)
+
+    def undo_index(self):
+        return self.entry_rows() - 1 if self.undo_entry is not None else None
+
+    def undo_rect(self):
+        rect = self.entry_rect(self.undo_index())
+        return QRectF(rect.right() - 74, rect.top() + 3, 74, rect.height() - 6)
+
+    def more_index(self):
+        count = len(self.day_entries())
+        return self.visible_limit() if count > self.max_entries and (
+            count > self.visible_limit() or self.expanded) else None
 
     def footer_extra(self):
         rows = self.entry_rows()
@@ -10536,10 +11006,13 @@ class CalendarPopup(ControlGlassPopup):
 
     def remove_rect(self, index):
         rect = self.entry_rect(index)
-        return QRectF(rect.right() - 22, rect.top() + 2, 22, rect.height() - 4)
+        return QRectF(rect.right() - 24, rect.top() + 2, 24, rect.height() - 4)
 
     def edit_rect(self, index):
-        return self.remove_rect(index).translated(-24, 0)
+        return self.remove_rect(index).translated(-26, 0)
+
+    def done_rect(self, index):
+        return self.remove_rect(index).translated(-52, 0)
 
     def set_removing_opacity(self, value):
         self.removing_opacity = value
@@ -10565,7 +11038,27 @@ class CalendarPopup(ControlGlassPopup):
         entry_id, self.removing_id = self.removing_id, None
         self.removing_opacity = 1.0
         if entry_id is not None:
+            original = next((dict(entry) for entry in self.agenda.entries if entry["id"] == entry_id), None)
+            self.undo_entry = original
+            self.undo_timer.start()
             self.agenda.remove(entry_id)
+
+    def undo_remove(self):
+        entry, self.undo_entry = self.undo_entry, None
+        self.undo_timer.stop()
+        if entry is not None:
+            self.agenda.restore(entry)
+
+    def drop_undo(self):
+        if self.undo_entry is not None:
+            self.undo_entry = None
+            self.agenda_changed()
+
+    def toggle_done(self, item):
+        if item["done"] == item["date"]:
+            self.agenda.reopen(item["id"])
+        else:
+            self.agenda.complete(item["id"], item["date"])
 
     def place_field(self):
         rows = self.entry_rows()
@@ -10577,22 +11070,20 @@ class CalendarPopup(ControlGlassPopup):
         self.time_field.setGeometry(self.padding, row, half, self.field_height)
         self.all_day.setGeometry(self.padding + width - half, row, half, self.field_height)
         row += self.field_height + 8
-        repeat = max(self.repeat_button.sizeHint().width(), half)
-        self.repeat_button.setGeometry(self.padding, row, repeat, self.field_height)
+        add = self.add_button.sizeHint().width()
+        self.repeat_button.setGeometry(self.padding, row, width - add - 8, self.field_height)
         add = self.add_button.sizeHint().width()
         self.add_button.setGeometry(self.padding + width - add, row, add, self.field_height)
 
     def set_repeat(self, repeat):
         self.repeat = repeat
         label = dict(APPOINTMENT_REPEATS)[repeat]
-        self.repeat_button.setText(f"↻  {label}")
-        self.repeat_button.setChecked(bool(repeat))
+        with QSignalBlocker(self.repeat_button):
+            self.repeat_button.setCurrentIndex(self.repeat_button.findData(repeat))
         self.repeat_button.setAccessibleName(f"Repetição: {label}")
 
-    def cycle_repeat(self, step):
-        keys = [key for key, _label in APPOINTMENT_REPEATS]
-        self.set_repeat(keys[(keys.index(self.repeat) + step) % len(keys)])
-        self.place_field()
+    def choose_repeat(self, repeat):
+        self.set_repeat(repeat or "")
         self.new_entry.setFocus()
 
     def default_time(self):
@@ -10710,6 +11201,11 @@ class CalendarPopup(ControlGlassPopup):
 
     def maybe_stop_composing(self):
         focus = QApplication.focusWidget()
+        if self.repeat_button.dropdown is not None:
+            return  # a lista de repetição está aberta
+        composer = self.entry_field.geometry().united(self.add_button.geometry()).adjusted(-4, -4, 4, 4)
+        if self.isVisible() and composer.contains(self.mapFromGlobal(QCursor.pos())):
+            return  # clique nos próprios controles (Dia todo, horário, repetição)
         if focus not in (self.new_entry, self.time_edit) and not self.new_entry.text().strip():
             self.set_composing(False)
 
@@ -10738,6 +11234,10 @@ class CalendarPopup(ControlGlassPopup):
 
     def selection_changed(self):
         self.entry_hover = None
+        self.expanded = False
+        if self.undo_entry is not None:
+            self.undo_entry = None
+            self.undo_timer.stop()
         self.place_field()
         self.resize_to_content()
 
@@ -10776,6 +11276,11 @@ class CalendarPopup(ControlGlassPopup):
                 self.month_progress = 1.0
         self.update()
 
+    def update_today_button(self):
+        today = self.month == QDate(self.today.year(), self.today.month(), 1) and self.selected == self.today
+        self.navigation[1].setEnabled(not today)
+        self.navigation[1].setToolTip("Você já está em hoje" if today else "Ir para hoje")
+
     def update_month_progress(self, progress):
         self.month_progress = progress
         if progress >= 1.0:
@@ -10786,8 +11291,9 @@ class CalendarPopup(ControlGlassPopup):
         return self.grid_top + 6 * self.max_cell + 71 + self.footer_extra()
 
     def cell_size(self):
-        return max(1, min(self.max_cell, (self.width() - 2 * self.padding) // 7,
-                          (self.height() - self.grid_top - 67 - self.footer_extra()) // 6))
+        # Só a largura define o dia: a altura muda animada ao abrir o criador de
+        # compromissos, e os números não podem encolher e crescer junto.
+        return max(1, min(self.max_cell, (self.width() - 2 * self.padding) // 7))
 
     def first_cell(self, month=None):
         month = self.month if month is None else month
@@ -10808,6 +11314,7 @@ class CalendarPopup(ControlGlassPopup):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        self.update_today_button()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setFont(self.calendar_font(17, QFont.Bold))
@@ -10918,11 +11425,14 @@ class CalendarPopup(ControlGlassPopup):
         time_font = self.calendar_font(12, QFont.DemiBold)
         title_font = self.calendar_font(13, QFont.Medium)
         time_width = 64
-        for index, entry in enumerate(entries[:self.max_entries]):
+        now = QDateTime.currentDateTime()
+        for index, entry in enumerate(entries[:self.visible_limit()]):
             rect = self.entry_rect(index)
             hovered = index == self.entry_hover
             painter.setOpacity(self.removing_opacity if entry["id"] == self.removing_id else 1.0)
             done = entry["done"] == entry["date"]
+            past = bool(entry["time"]) and QDateTime(QDate.fromString(entry["date"], Qt.ISODate),
+                                                     QTime.fromString(entry["time"], "HH:mm")) < now
             if entry["id"] in (self.editing_id, self.focus_id):
                 editing = QColor(CONTROL_ACCENT)
                 editing.setAlpha(46)
@@ -10934,7 +11444,7 @@ class CalendarPopup(ControlGlassPopup):
                 painter.setBrush(self.highlight)
                 painter.drawRoundedRect(rect.adjusted(-6, 0, 6, 0), 7, 7)
             painter.setFont(time_font)
-            painter.setPen(self.day_ink if entry["time"] else self.secondary)
+            painter.setPen(self.secondary if not entry["time"] or past or done else self.day_ink)
             label = entry["time"] or "Dia todo"
             # Adiado pelo aviso: a linha mostra o novo horário, marcada como adiada.
             snooze = QDateTime.fromString(entry.get("snooze", ""), Qt.ISODate)
@@ -10947,7 +11457,7 @@ class CalendarPopup(ControlGlassPopup):
                 painter.drawText(QRectF(rect.left(), rect.top(), time_width, rect.height()),
                                  Qt.AlignLeft | Qt.AlignVCenter, label)
             painter.setFont(title_font)
-            painter.setPen(self.secondary if done else self.day_ink)
+            painter.setPen(self.secondary if done or past else self.day_ink)
             if done:
                 struck = QFont(title_font)
                 struck.setStrikeOut(True)
@@ -10955,7 +11465,7 @@ class CalendarPopup(ControlGlassPopup):
             badge = "adiado" if snoozed else ""
             badge_font = self.calendar_font(11, QFont.Medium)
             badge_width = QFontMetrics(badge_font).horizontalAdvance(badge) + 8 if badge else 0
-            available = int(rect.width() - time_width - (48 if hovered else 0) - (20 if entry["repeat"] else 0)
+            available = int(rect.width() - time_width - (80 if hovered else 0) - (20 if entry["repeat"] else 0)
                             - badge_width)
             title = painter.fontMetrics().elidedText(entry["title"], Qt.ElideRight, max(0, available))
             painter.drawText(QRectF(rect.left() + time_width, rect.top(), available, rect.height()),
@@ -10978,17 +11488,43 @@ class CalendarPopup(ControlGlassPopup):
             if hovered:
                 self.paint_row_actions(painter, index)
         painter.setOpacity(1.0)
-        if len(entries) > self.max_entries:
-            rect = self.entry_rect(self.max_entries)
-            painter.setFont(self.calendar_font(12, QFont.Medium))
-            painter.setPen(self.secondary)
-            extra = len(entries) - self.max_entries
-            painter.drawText(rect.adjusted(time_width, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter,
-                             f"e mais {extra} compromisso{'s' if extra > 1 else ''}")
+        more = self.more_index()
+        if more is not None:
+            rect = self.entry_rect(more)
+            if self.entry_hover == "more":
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.highlight)
+                painter.drawRoundedRect(rect.adjusted(-6, 0, 6, 0), 7, 7)
+            painter.setFont(self.calendar_font(12, QFont.DemiBold))
+            painter.setPen(CONTROL_ACCENT)
+            extra = len(entries) - self.visible_limit()
+            text = ("Mostrar menos" if self.expanded and extra <= 0 else
+                    f"Mostrar mais {extra} compromisso{'s' if extra > 1 else ''}")
+            painter.drawText(rect.adjusted(time_width, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, text)
+        undo = self.undo_index()
+        if undo is not None:
+            rect = self.entry_rect(undo)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.neutral)
+            painter.drawRoundedRect(rect.adjusted(-6, 1, 6, -1), 8, 8)
+            painter.setFont(self.calendar_font(12, QFont.Normal))
+            painter.setPen(self.day_ink)
+            painter.drawText(rect.adjusted(2, 0, -80, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                             painter.fontMetrics().elidedText(f"“{self.undo_entry['title']}” excluído",
+                                                              Qt.ElideRight, int(rect.width() - 82)))
+            button = self.undo_rect()
+            if self.entry_hover == "undo":
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(self.highlight)
+                painter.drawRoundedRect(button, 7, 7)
+            painter.setFont(self.calendar_font(12, QFont.DemiBold))
+            painter.setPen(CONTROL_ACCENT)
+            painter.drawText(button, Qt.AlignCenter, "Desfazer")
 
     def paint_row_actions(self, painter, index):
-        """Editar (lápis) e Excluir (×) aparecem à direita da linha sob o cursor."""
-        for rect, kind in ((self.edit_rect(index), "edit"), (self.remove_rect(index), "remove")):
+        """Concluir (✓), Editar (lápis) e Excluir (×) aparecem à direita da linha sob o cursor."""
+        for rect, kind in ((self.done_rect(index), "done"), (self.edit_rect(index), "edit"),
+                           (self.remove_rect(index), "remove")):
             if rect.contains(self.mapFromGlobal(QCursor.pos()).toPointF()):
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(self.highlight)
@@ -10996,7 +11532,10 @@ class CalendarPopup(ControlGlassPopup):
             painter.setPen(QPen(self.secondary, 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.setBrush(Qt.NoBrush)
             center = rect.center()
-            if kind == "remove":
+            if kind == "done":
+                painter.drawPolyline([center + QPointF(-4.2, 0.2), center + QPointF(-1.2, 3.2),
+                                      center + QPointF(4.4, -3)])
+            elif kind == "remove":
                 size = 3.6
                 painter.drawLine(center + QPointF(-size, -size), center + QPointF(size, size))
                 painter.drawLine(center + QPointF(-size, size), center + QPointF(size, -size))
@@ -11007,9 +11546,14 @@ class CalendarPopup(ControlGlassPopup):
                 painter.drawLine(tip, tip + QPointF(2.6, 0))
 
     def entry_at(self, point):
-        for index in range(min(len(self.day_entries()), self.max_entries)):
+        for index in range(min(len(self.day_entries()), self.visible_limit())):
             if self.entry_rect(index).adjusted(-6, 0, 6, 0).contains(point):
                 return index
+        more = self.more_index()
+        if more is not None and self.entry_rect(more).adjusted(-6, 0, 6, 0).contains(point):
+            return "more"
+        if self.undo_entry is not None and self.undo_rect().contains(point):
+            return "undo"
         return None
 
     def hit(self, point):
@@ -11037,10 +11581,19 @@ class CalendarPopup(ControlGlassPopup):
         if not self.rect().contains(event.position().toPoint()):
             return super().mousePressEvent(event)
         entry = self.entry_at(event.position())
+        if entry == "more":
+            self.expanded = not self.expanded
+            self.agenda_changed()
+            return
+        if entry == "undo":
+            self.undo_remove()
+            return
         if entry is not None:
             item = self.day_entries()[entry]
             if self.remove_rect(entry).contains(event.position()):
                 self.remove_entry(item)
+            elif self.done_rect(entry).contains(event.position()):
+                self.toggle_done(item)
             elif item["id"] != self.removing_id:
                 self.start_edit(item)
             return
@@ -11052,6 +11605,14 @@ class CalendarPopup(ControlGlassPopup):
             else:
                 self.update()
             self.selection_changed()
+
+    def mouseDoubleClickEvent(self, event):
+        """Duplo clique num dia: já abre o campo para marcar um compromisso nele."""
+        if self.hit(event.position()) is not None:
+            self.mousePressEvent(event)
+            self.new_entry.setFocus()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def wheelEvent(self, event):
         self.shift_month(-1 if event.angleDelta().y() > 0 else 1)
@@ -11092,6 +11653,9 @@ class CalendarPopup(ControlGlassPopup):
         self.month_motion.stop()
         self.previous_month = None
         self.focus_id = None
+        self.expanded = False
+        self.undo_entry = None
+        self.undo_timer.stop()
         if self.removing_id is not None:
             self.remove_motion.stop()
             self.finish_remove()
@@ -11631,7 +12195,539 @@ class NotesPopup(ControlGlassPopup):
             self.deleteLater()
 
 
+DOWNLOAD_QUALITIES = [("best", "Melhor"), ("1080", "1080p"), ("720", "720p"),
+                      ("480", "480p"), ("audio", "Só áudio")]
+DOWNLOAD_SITES = "Redes sociais e YouTube"
+
+
+def download_folder(cfg) -> Path:
+    custom = str(cfg.get("download_folder") or "").strip()
+    return Path(custom) if custom else known_folder("Downloads")
+
+
+def looks_like_video_link(text: str) -> bool:
+    text = text.strip()
+    return bool(re.fullmatch(r"https?://\S+", text)) and len(text) < 2048
+
+
+class DownloadManager(QObject):
+    """Fila de downloads de vídeo. Cada download roda em outro processo
+    (video_download.py), para o yt-dlp não ocupar a memória do dock em repouso."""
+
+    changed = Signal()
+    finished = Signal(dict)
+    kept_jobs = 5
+
+    def __init__(self, bar):
+        super().__init__(bar)
+        self.bar = bar
+        self.jobs = []
+        self.next_id = 1
+        self.process = None
+        self.current = None
+        self.buffer = b""
+        self.unseen = False
+        QApplication.instance().aboutToQuit.connect(self.stop_all)
+
+    # ---- fila ---------------------------------------------------------------
+    def add(self, url):
+        job = {"id": self.next_id, "url": url.strip(), "title": "", "state": "queued",
+               "percent": None, "speed": None, "eta": None, "path": "", "message": ""}
+        self.next_id += 1
+        self.jobs.insert(0, job)
+        finished = [item for item in self.jobs if item["state"] in ("done", "error", "canceled")]
+        for old in finished[max(0, self.kept_jobs - (len(self.jobs) - len(finished))):]:
+            self.jobs.remove(old)
+        self.start_next()
+        self.changed.emit()
+        return job
+
+    def cancel(self, job):
+        if job["state"] == "queued":
+            job["state"], job["message"] = "canceled", "Cancelado"
+        elif job is self.current and self.process is not None:
+            job["state"], job["message"] = "canceled", "Cancelado"
+            self.process.kill()
+        self.changed.emit()
+
+    def dismiss(self, job):
+        if job["state"] in ("done", "error", "canceled") and job in self.jobs:
+            self.jobs.remove(job)
+            self.changed.emit()
+
+    def prune_missing(self):
+        """Tira da lista os vídeos concluídos cujo arquivo foi apagado ou movido."""
+        missing = [job for job in self.jobs if job["state"] == "done" and job["path"]
+                   and not Path(job["path"]).exists()]
+        for job in missing:
+            self.jobs.remove(job)
+        if missing:
+            self.changed.emit()
+
+    def running(self):
+        return self.current is not None
+
+    def overall_progress(self):
+        if self.current is None:
+            return None
+        percent = self.current["percent"]
+        return (percent or 0) / 100
+
+    def mark_seen(self):
+        if self.unseen:
+            self.unseen = False
+            self.changed.emit()
+
+    def command(self, job):
+        cfg = self.bar.group.cfg if self.bar.group is not None else DEFAULT_CONFIG
+        folder = str(download_folder(cfg))
+        quality = str(cfg.get("download_quality") or "best")
+        if FROZEN:
+            return sys.executable, ["--video-download", job["url"], folder, quality]
+        return sys.executable, [str(APP_DIR / "video_download.py"), job["url"], folder, quality]
+
+    def start_next(self):
+        if self.current is not None:
+            return
+        job = next((item for item in reversed(self.jobs) if item["state"] == "queued"), None)
+        if job is None:
+            return
+        self.current = job
+        job["state"] = "running"
+        self.buffer = b""
+        process = self.process = QProcess(self)
+        process.setProcessChannelMode(QProcess.SeparateChannels)
+        process.readyReadStandardOutput.connect(self.read_output)
+        process.finished.connect(self.process_finished)
+        process.errorOccurred.connect(self.process_error)
+        program, arguments = self.command(job)
+        process.start(program, arguments)
+
+    # ---- comunicação com o processo -------------------------------------------
+    def read_output(self):
+        if self.process is None:
+            return
+        self.buffer += bytes(self.process.readAllStandardOutput())
+        *lines, self.buffer = self.buffer.split(b"\n")
+        for line in lines:
+            try:
+                message = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            self.handle(message)
+        self.changed.emit()
+
+    def handle(self, message):
+        job = self.current
+        if job is None or job["state"] == "canceled":
+            return
+        event = message.get("event")
+        if event == "title":
+            job["title"] = str(message.get("title") or "")
+        elif event == "progress":
+            job["percent"] = message.get("percent")
+            job["speed"] = message.get("speed")
+            job["eta"] = message.get("eta")
+        elif event == "done":
+            job["state"], job["path"], job["percent"] = "done", str(message.get("path") or ""), 100
+        elif event == "error":
+            job["state"], job["message"] = "error", str(message.get("message") or "O download falhou.")
+
+    def process_error(self, error):
+        if error == QProcess.FailedToStart:
+            self.process_finished(-1, QProcess.CrashExit)
+
+    def process_finished(self, _code=0, _status=None):
+        if self.process is None:
+            return
+        self.read_output()
+        job, process = self.current, self.process
+        self.current = self.process = None
+        process.deleteLater()
+        if job is not None:
+            if job["state"] == "running":
+                job["state"], job["message"] = "error", "O download foi interrompido."
+            if job["state"] == "done":
+                self.unseen = True
+                log(f"vídeo baixado: {job['path']}")
+            elif job["state"] == "error":
+                log(f"download de vídeo falhou ({job['url']}): {job['message']}")
+            self.finished.emit(job)
+        self.start_next()
+        self.changed.emit()
+        if self.current is None:
+            schedule_trim(1500)
+
+    def stop_all(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.waitForFinished(1000)
+
+
+def format_bytes_rate(speed):
+    if not speed:
+        return ""
+    for unit, size in (("MB/s", 1024 ** 2), ("KB/s", 1024)):
+        if speed >= size:
+            return f"{speed / size:.1f} {unit}".replace(".", ",")
+    return f"{speed:.0f} B/s"
+
+
+class DownloadJobRow(QWidget):
+    """Um download na lista: título, situação, barra de progresso e ação."""
+    row_height = 54
+
+    def __init__(self, popup, job):
+        super().__init__(popup)
+        self.popup = popup
+        self.job = job
+        self.setFixedHeight(self.row_height)
+        self.setMouseTracking(True)
+        self.hover_action = False
+
+    def action_rect(self):
+        return QRectF(self.width() - 30, (self.height() - 24) / 2, 24, 24)
+
+    def action_kind(self):
+        state = self.job["state"]
+        if state in ("queued", "running"):
+            return "cancel"
+        if state == "done" and self.job["path"]:
+            return "folder"
+        return "dismiss"
+
+    def detail(self):
+        job = self.job
+        state = job["state"]
+        if state == "queued":
+            return "Na fila"
+        if state == "running":
+            if job["percent"] is None:
+                return "Preparando…"
+            parts = [f"{job['percent']:.0f}%"]
+            if rate := format_bytes_rate(job["speed"]):
+                parts.append(rate)
+            if job["eta"]:
+                eta = int(job["eta"])
+                parts.append(f"{eta // 60} min restantes" if eta >= 90 else f"{eta} s restantes")
+            return " · ".join(parts)
+        if state == "done":
+            return "Concluído · " + (Path(job["path"]).name if job["path"] else "")
+        return job["message"] or "Falhou"
+
+    def mouseMoveEvent(self, event):
+        hover = self.action_rect().contains(event.position())
+        if hover != self.hover_action:
+            self.hover_action = hover
+            self.setCursor(Qt.PointingHandCursor if hover or self.job["state"] == "done" else Qt.ArrowCursor)
+            self.update()
+
+    def leaveEvent(self, event):
+        self.hover_action = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        kind = self.action_kind()
+        if self.action_rect().contains(event.position()):
+            if kind == "cancel":
+                self.popup.manager.cancel(self.job)
+            elif kind == "folder":
+                self.popup.reveal(self.job["path"])
+            else:
+                self.popup.manager.dismiss(self.job)
+        elif self.job["state"] == "done" and self.job["path"]:
+            self.popup.open_file(self.job["path"])
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        popup = self.popup
+        rect = QRectF(self.rect()).adjusted(0.5, 3.5, -0.5, -3.5)
+        fill = QColor(popup.ink)
+        fill.setAlpha(15 if self.underMouse() else 11)
+        painter.setPen(QPen(popup.rim, 1))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(rect, 11, 11)
+        job, state = self.job, self.job["state"]
+        text_right = rect.right() - 40
+        title_font = QFont(self.font())
+        title_font.setPixelSize(12)
+        title_font.setWeight(QFont.DemiBold)
+        painter.setFont(title_font)
+        painter.setPen(popup.ink)
+        title = job["title"] or job["url"]
+        title = QFontMetrics(title_font).elidedText(title, Qt.ElideRight, round(text_right - rect.left() - 12))
+        painter.drawText(QRectF(rect.left() + 12, rect.top() + 6, text_right - rect.left() - 12, 18),
+                         Qt.AlignLeft | Qt.AlignVCenter, title)
+        detail_font = QFont(self.font())
+        detail_font.setPixelSize(11)
+        painter.setFont(detail_font)
+        error = state == "error"
+        detail_ink = QColor("#a82731" if surface_uses_dark_ink(popup.surface) else "#ff918b") if error else popup.secondary
+        painter.setPen(detail_ink)
+        detail = QFontMetrics(detail_font).elidedText(self.detail(), Qt.ElideRight, round(text_right - rect.left() - 12))
+        painter.drawText(QRectF(rect.left() + 12, rect.top() + 23, text_right - rect.left() - 12, 16),
+                         Qt.AlignLeft | Qt.AlignVCenter, detail)
+        if state == "running":
+            track = QRectF(rect.left() + 12, rect.bottom() - 8, text_right - rect.left() - 12, 3)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(popup.neutral)
+            painter.drawRoundedRect(track, 1.5, 1.5)
+            fraction = (job["percent"] or 0) / 100
+            if fraction > 0:
+                painter.setBrush(CONTROL_ACCENT)
+                painter.drawRoundedRect(QRectF(track.left(), track.top(), max(3, track.width() * fraction), 3), 1.5, 1.5)
+        # ação à direita
+        action = self.action_rect()
+        if self.hover_action:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(popup.highlight)
+            painter.drawEllipse(action)
+        ink = QColor(popup.ink if self.hover_action else popup.secondary)
+        painter.setPen(QPen(ink, 1.3, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        center = action.center()
+        kind = self.action_kind()
+        if kind in ("cancel", "dismiss"):
+            for dx, dy in ((-3.6, -3.6), (-3.6, 3.6)):
+                painter.drawLine(center + QPointF(dx, dy), center - QPointF(dx, dy))
+        else:
+            folder = QPainterPath(center + QPointF(-6, -3.6))
+            folder.lineTo(center + QPointF(-2.2, -3.6))
+            folder.lineTo(center + QPointF(-0.8, -2.1))
+            folder.lineTo(center + QPointF(6, -2.1))
+            folder.lineTo(center + QPointF(6, 4.6))
+            folder.lineTo(center + QPointF(-6, 4.6))
+            folder.closeSubpath()
+            painter.drawPath(folder)
+
+
+class DownloadsPopup(ControlGlassPopup):
+    """Baixar vídeos: cola o link, escolhe Baixar e acompanha a fila."""
+    panel_width = 354
+    max_height = 520
+    opening_scale = 0.95
+
+    def __init__(self, bar):
+        super().__init__(bar)
+        self.setWindowTitle("Baixar vídeos — Pingo Desk")
+        self.manager = bar.downloads
+        self.rows = []
+        title = QLabel("Baixar vídeos")
+        title.setObjectName("downloadsTitle")
+        caption = QLabel(DOWNLOAD_SITES)
+        caption.setObjectName("downloadsCaption")
+        self.link = QLineEdit()
+        self.link.setPlaceholderText("Cole o link do vídeo")
+        self.link.setAccessibleName("Link do vídeo")
+        self.link.setClearButtonEnabled(True)
+        self.link.setTextMargins(8, 0, 0, 0)
+        self.link.setFixedHeight(34)
+        self.link.textChanged.connect(self.refresh_button)
+        self.link.returnPressed.connect(self.start)
+        self.download = QPushButton("Baixar")
+        self.download.setObjectName("downloadsStart")
+        self.download.setCursor(Qt.PointingHandCursor)
+        self.download.setFixedHeight(34)
+        self.download.clicked.connect(self.start)
+        self.hint = QLabel()
+        self.hint.setObjectName("downloadsHint")
+        self.hint.setWordWrap(True)
+        self.list_area = QWidget()
+        self.list_layout = QVBoxLayout(self.list_area)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(2)
+        self.empty = QLabel("Os vídeos baixados aparecem aqui.")
+        self.empty.setObjectName("downloadsCaption")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.setFixedHeight(46)
+        self.destination = QLabel()
+        self.destination.setObjectName("downloadsCaption")
+        settings = QPushButton("Alterar")
+        settings.setObjectName("downloadsLink")
+        settings.setCursor(Qt.PointingHandCursor)
+        settings.clicked.connect(self.open_settings)
+        header = QVBoxLayout()
+        header.setSpacing(0)
+        header.addWidget(title)
+        header.addWidget(caption)
+        entry = QHBoxLayout()
+        entry.setSpacing(8)
+        entry.addWidget(NotesField(self, self.link, radius=10), 1)
+        entry.addWidget(self.download)
+        footer = QHBoxLayout()
+        footer.addWidget(self.destination, 1)
+        footer.addWidget(settings)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 14, 22, 25)
+        layout.setSpacing(8)
+        layout.addLayout(header)
+        layout.addSpacing(4)
+        layout.addLayout(entry)
+        layout.addWidget(self.hint)
+        layout.addWidget(self.empty)
+        layout.addWidget(self.list_area)
+        layout.addStretch(1)
+        layout.addLayout(footer)
+        self.manager.changed.connect(self.refresh_jobs)
+        self.apply_surface(bar.effective_surface())
+        self.refresh_button()
+        self.refresh_jobs()
+
+    def apply_surface(self, surface):
+        super().apply_surface(surface)
+        light = surface_uses_dark_ink(surface)
+        ink, caption = self.ink.name(), self.secondary.name()
+        self.setStyleSheet(f"""
+            QLabel, QPushButton {{ color: {ink}; font-size: 12px; }}
+            QLabel#downloadsTitle {{ font-size: 17px; font-weight: 600; }}
+            QLabel#downloadsCaption {{ color: {caption}; font-size: 12px; }}
+            QLabel#downloadsHint {{ color: {"#a82731" if light else "#ff918b"}; font-size: 11px; }}
+            QPushButton#downloadsLink {{ background: transparent; border: 1px solid transparent;
+                                        border-radius: 10px; padding: 5px 8px; font-size: 11px; }}
+            QPushButton#downloadsLink:hover {{ background: {self.highlight.name(QColor.HexArgb)}; }}
+            QPushButton#downloadsStart {{ background: {CONTROL_ACCENT.name()}; border: 0; border-radius: 10px;
+                color: white; font-size: 12px; font-weight: 600; padding: 0 16px; }}
+            QPushButton#downloadsStart:hover {{ background: {CONTROL_ACCENT.lighter(112).name()}; }}
+            QPushButton#downloadsStart:disabled {{ background: {self.neutral.name(QColor.HexArgb)};
+                color: {caption}; }}
+            QLineEdit {{ background: transparent; border: 0; color: {ink};
+                selection-color: white; selection-background-color: {CONTROL_ACCENT.name()}; font-size: 13px; }}
+        """)
+        palette = self.link.palette()
+        placeholder = QColor(self.secondary)
+        placeholder.setAlpha(168)
+        palette.setColor(QPalette.PlaceholderText, placeholder)
+        self.link.setPalette(palette)
+        for row in self.rows:
+            row.update()
+
+    # ---- ações ------------------------------------------------------------------
+    def refresh_button(self):
+        text = self.link.text().strip()
+        self.download.setEnabled(bool(text))
+        if self.hint.text() and (not text or looks_like_video_link(text)):
+            self.hint.clear()
+            self.hint.hide()
+            self.resize_to_content()
+
+    def start(self):
+        text = self.link.text().strip()
+        if not text:
+            return
+        if not looks_like_video_link(text):
+            self.hint.setText("Cole o endereço completo do vídeo, começando com https://")
+            self.hint.show()
+            self.resize_to_content()
+            return
+        self.manager.add(text)
+        self.link.clear()
+        self.link.setFocus()
+
+    def open_settings(self):
+        self.close()
+        if self.bar.group is not None:
+            self.bar.group.show_settings("downloads")
+
+    def reveal(self, path):
+        target = Path(path)
+        if target.exists():
+            # O Explorador só entende /select com o caminho entre aspas depois da vírgula;
+            # passar como lista faria o Python pôr aspas no argumento inteiro.
+            subprocess.Popen(f'explorer.exe /select,"{target.resolve()}"')
+        else:
+            os.startfile(str(target.parent if target.parent.exists() else download_folder(self.cfg())))
+        self.close()
+
+    def open_file(self, path):
+        if Path(path).exists():
+            os.startfile(path)
+            self.close()
+
+    def cfg(self):
+        return self.bar.group.cfg if self.bar.group is not None else DEFAULT_CONFIG
+
+    def refresh_destination(self):
+        cfg = self.cfg()
+        folder = download_folder(cfg)
+        quality = dict(DOWNLOAD_QUALITIES).get(str(cfg.get("download_quality") or "best"), "Melhor")
+        quality = "melhor qualidade" if quality == "Melhor" else quality
+        self.destination.setText(f"Salvando em {folder.name or folder} · {quality}")
+        self.destination.setToolTip(str(folder))
+
+    def refresh_jobs(self):
+        jobs = self.manager.jobs
+        ids = [job["id"] for job in jobs]
+        if [row.job["id"] for row in self.rows] != ids:
+            for row in self.rows:
+                row.deleteLater()
+            self.rows = [DownloadJobRow(self, job) for job in jobs[:4]]
+            for row in self.rows:
+                self.list_layout.addWidget(row)
+        for row in self.rows:
+            row.update()
+        self.empty.setVisible(not jobs)
+        self.list_area.setVisible(bool(jobs))
+        self.resize_to_content()
+
+    def desired_height(self):
+        rows = min(len(self.manager.jobs), 4)
+        hint = 22 if self.hint.isVisible() else 0
+        return 196 + hint + (rows * DownloadJobRow.row_height if rows else 46)
+
+    def toggle(self, anchor_widget):
+        if self.isVisible() and not self.closing:
+            self.close()
+            return
+        clip = QGuiApplication.clipboard().text().strip()
+        if not self.link.text() and looks_like_video_link(clip):
+            self.link.setText(clip)
+            self.link.selectAll()
+        self.refresh_destination()
+        self.manager.prune_missing()
+        self.bar.apply_popup_surface(self)
+        right = anchor_widget.mapToGlobal(QPoint(anchor_widget.width(), 0)).x()
+        self.open_at(right)
+        self.link.setFocus()
+        self.manager.mark_seen()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        # O painel é recriado no próximo clique; a fila continua no gerenciador.
+        if self.bar.downloads_popup is self and not self.link.text():
+            self.bar.downloads_popup = None
+            self.deleteLater()
+
+
+class BluetoothScanBar(QWidget):
+    """Faixa fina que corre enquanto o Windows procura dispositivos."""
+
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+        self.setFixedHeight(3)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        track = QRectF(self.rect())
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(self.popup.neutral)
+        painter.drawRoundedRect(track, 1.5, 1.5)
+        phase = self.popup.activity / 360.0
+        width = track.width() * 0.32
+        left = -width + (track.width() + width) * phase
+        segment = QRectF(left, 0, width, track.height()).intersected(track)
+        painter.setBrush(CONTROL_ACCENT)
+        painter.drawRoundedRect(segment, 1.5, 1.5)
+
+
 class BluetoothPopup(ControlGlassPopup):
+    max_height = 500
+    message_time = 5000
 
     def __init__(self, bar):
         super().__init__(bar)
@@ -11639,12 +12735,15 @@ class BluetoothPopup(ControlGlassPopup):
         self.setAccessibleName("Dispositivos Bluetooth")
         self.entering = set()
         self.rows = {}
+        self.rows_scanning = False
+        self.failed = set()
         self.row_progress = 1.0
         self.activity = 0.0
+        self.last_activation = 0.0
         self.activity_motion = QVariantAnimation(self)
         self.activity_motion.setStartValue(0.0)
         self.activity_motion.setEndValue(360.0)
-        self.activity_motion.setDuration(900)
+        self.activity_motion.setDuration(1100)
         self.activity_motion.setLoopCount(-1)
         self.activity_motion.valueChanged.connect(self.repaint_activity)
         self.row_motion = QVariantAnimation(self)
@@ -11654,47 +12753,94 @@ class BluetoothPopup(ControlGlassPopup):
         self.row_motion.setEasingCurve(QEasingCurve.OutCubic)
         self.row_motion.valueChanged.connect(self.repaint_rows)
         self.row_motion.finished.connect(self.entering.clear)
+        self.message_timer = QTimer(self, singleShot=True, interval=self.message_time)
+        self.message_timer.timeout.connect(lambda: self.display())
+        self.message = ("", "info")
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 24)
-        layout.setSpacing(4)
+        layout.setContentsMargins(22, 16, 22, 22)
+        layout.setSpacing(6)
         header = QHBoxLayout()
         header.setSpacing(6)
+        heading = QVBoxLayout()
+        heading.setSpacing(0)
         title = QLabel("Bluetooth")
         title.setObjectName("bluetoothTitle")
-        header.addWidget(title, 1)
+        self.caption = QLabel()
+        self.caption.setObjectName("bluetoothCaption")
+        heading.addWidget(title)
+        heading.addWidget(self.caption)
+        header.addLayout(heading, 1)
         self.refresh = BluetoothActivityButton(self)
-        self.refresh.clicked.connect(lambda: bar.query_bluetooth("list"))
+        self.refresh.setCursor(Qt.PointingHandCursor)
+        self.refresh.clicked.connect(self.scan)
         header.addWidget(self.refresh)
         self.radio = BluetoothSwitch(self)
+        self.radio.setCursor(Qt.PointingHandCursor)
         self.radio.clicked.connect(self.toggle_radio)
         header.addWidget(self.radio)
         layout.addLayout(header)
+        self.scan_bar = BluetoothScanBar(self)
+        layout.addWidget(self.scan_bar)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.status.setObjectName("bluetoothStatus")
         layout.addWidget(self.status)
+
+        # Estado vazio (desligado, indisponível, nada por perto): explica e oferece o próximo passo.
+        self.placeholder = QWidget()
+        empty = QVBoxLayout(self.placeholder)
+        empty.setContentsMargins(8, 14, 8, 10)
+        empty.setSpacing(6)
+        self.empty_glyph = QLabel("\ue702")
+        self.empty_glyph.setObjectName("bluetoothGlyph")
+        self.empty_glyph.setAlignment(Qt.AlignCenter)
+        self.empty_glyph.setFixedSize(52, 52)
+        self.empty_title = QLabel()
+        self.empty_title.setObjectName("bluetoothEmptyTitle")
+        self.empty_title.setAlignment(Qt.AlignCenter)
+        self.empty_text = QLabel()
+        self.empty_text.setObjectName("bluetoothCaption")
+        self.empty_text.setAlignment(Qt.AlignCenter)
+        self.empty_text.setWordWrap(True)
+        self.empty_action = QPushButton()
+        self.empty_action.setObjectName("bluetoothPrimary")
+        self.empty_action.setCursor(Qt.PointingHandCursor)
+        self.empty_action.setFixedHeight(32)
+        self.empty_action.clicked.connect(self.run_empty_action)
+        self.empty_handler = None
+        empty.addWidget(self.empty_glyph, 0, Qt.AlignHCenter)
+        empty.addSpacing(2)
+        empty.addWidget(self.empty_title)
+        empty.addWidget(self.empty_text)
+        empty.addSpacing(6)
+        empty.addWidget(self.empty_action, 0, Qt.AlignHCenter)
+        layout.addWidget(self.placeholder)
+
         self.devices = QTreeWidget()
         self.devices.setHeaderHidden(True)
         self.devices.setRootIsDecorated(False)
         self.devices.setIndentation(0)
         self.devices.setMouseTracking(True)
         self.devices.viewport().installEventFilter(self)
+        self.devices.viewport().setCursor(Qt.PointingHandCursor)
         self.devices.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.devices.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.devices.setMinimumHeight(24)
         self.devices.setAccessibleName("Dispositivos Bluetooth")
         self.devices.setItemDelegate(BluetoothDeviceDelegate(self))
-        self.devices.currentItemChanged.connect(self.update_action)
+        self.devices.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.devices.customContextMenuRequested.connect(self.device_menu)
+        self.devices.itemClicked.connect(self.activate_device)
         self.devices.itemActivated.connect(self.activate_device)
         layout.addWidget(self.devices, 1)
-        self.action = QPushButton()
-        self.action.clicked.connect(self.activate_device)
-        layout.addWidget(self.action)
         rule = QWidget()
         rule.setObjectName("bluetoothRule")
         rule.setFixedHeight(1)
         layout.addWidget(rule)
-        settings = QPushButton("Configurações de Bluetooth…")
+        settings = QPushButton("Configurações de Bluetooth")
+        settings.setObjectName("bluetoothFooter")
+        settings.setCursor(Qt.PointingHandCursor)
         settings.clicked.connect(self.open_settings)
         layout.addWidget(settings)
         self.apply_surface(bar.effective_surface())
@@ -11703,10 +12849,17 @@ class BluetoothPopup(ControlGlassPopup):
     def apply_surface(self, surface):
         light = surface_uses_dark_ink(surface)
         super().apply_surface(surface)
+        self.alert = QColor("#a82731" if light else "#ff918b")
+        self.success = QColor("#1d7f45" if light else "#7ddc9a")
         self.setStyleSheet(f"""
             QLabel, QPushButton, QTreeWidget {{ color: {self.ink.name()}; font-size: 13px; }}
-            QLabel#bluetoothTitle {{ font-size: 16px; font-weight: 600; }}
-            QLabel#bluetoothStatus {{ color: {self.secondary.name()}; font-size: 11px; padding: 2px 8px; }}
+            QLabel#bluetoothTitle {{ font-size: 17px; font-weight: 600; }}
+            QLabel#bluetoothCaption {{ color: {self.secondary.name()}; font-size: 12px; }}
+            QLabel#bluetoothEmptyTitle {{ font-size: 14px; font-weight: 600; }}
+            QLabel#bluetoothGlyph {{ font-family: "Segoe MDL2 Assets"; font-size: 22px;
+                background: {self.neutral.name(QColor.HexArgb)}; border-radius: 26px; }}
+            QLabel#bluetoothStatus {{ font-size: 12px; padding: 7px 10px; border-radius: 10px;
+                background: {self.neutral.name(QColor.HexArgb)}; }}
             QWidget#bluetoothRule {{ background: {self.rim.name(QColor.HexArgb)}; }}
             QTreeWidget {{ background: transparent; border: 0; outline: 0; }}
             QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 11px;
@@ -11714,12 +12867,19 @@ class BluetoothPopup(ControlGlassPopup):
             QPushButton:hover {{ background: {self.highlight.name(QColor.HexArgb)}; }}
             QPushButton:focus {{ border-color: {self.rim.name(QColor.HexArgb)}; }}
             QPushButton:disabled {{ color: {self.secondary.name()}; }}
+            QPushButton#bluetoothFooter {{ font-size: 12px; }}
+            QPushButton#bluetoothPrimary {{ background: {CONTROL_ACCENT.name()}; border: 0; border-radius: 10px;
+                color: white; font-size: 12px; font-weight: 600; padding: 0 18px; text-align: center; }}
+            QPushButton#bluetoothPrimary:hover {{ background: {CONTROL_ACCENT.lighter(112).name()}; }}
+            QPushButton#bluetoothPrimary:disabled {{ background: {self.neutral.name(QColor.HexArgb)};
+                color: {self.secondary.name()}; }}
             {panel_scrollbar_style(light)}
         """)
+        self.show_message()
 
     def eventFilter(self, watched, event):
         if watched is self.devices.viewport() and event.type() in (
-                QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+                QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.Leave):
             watched.update()
         return super().eventFilter(watched, event)
 
@@ -11729,62 +12889,128 @@ class BluetoothPopup(ControlGlassPopup):
             return "Conectados"
         return "Meus dispositivos" if device["paired"] else "Outros dispositivos"
 
-    def display(self, message=""):
+    def device_state(self, device):
+        action, target = self.bar.bluetooth_action, self.bar.bluetooth_target
+        if target == device["id"] and action == "pair":
+            return "pairing"
+        if target == device["id"] and action == "unpair":
+            return "removing"
+        return "failed" if device["id"] in self.failed else None
+
+    def device_detail(self, device, state):
+        if state == "pairing":
+            return "Pareando… confirme no acessório", self.secondary
+        if state == "removing":
+            return "Removendo…", self.secondary
+        if state == "failed":
+            return "Não pareou · tente de novo", self.alert
+        if device["connected"]:
+            percent = device.get("battery")
+            if percent is None:
+                return "Conectado", self.secondary
+            return f"Conectado · {percent}%", self.alert if percent <= 20 else self.secondary
+        if device["paired"]:
+            return "Pareado · não conectado", self.secondary
+        return "Disponível para parear", self.secondary
+
+    def display(self, message=None, kind="info"):
+        if message is not None:
+            self.message = (message, kind)
+            self.message_timer.stop()
+            if message:
+                self.message_timer.start()
+        elif not self.message_timer.isActive():
+            self.message = ("", "info")
         state = self.bar.bluetooth_snapshot
         enabled = state.get("enabled", False)
         operation = self.bar.bluetooth_action
-        self.radio.set_active(enabled)
+        idle = operation in ("", "status", "list")
+        self.radio.set_active(enabled if operation != "radio" else self.bar.bluetooth_target == "On")
         self.radio.setAccessibleName("Desligar Bluetooth" if enabled else "Ligar Bluetooth")
         self.radio.setToolTip(self.radio.accessibleName())
-        self.radio.setEnabled(state.get("controllable", False) and operation in ("", "list"))
-        self.refresh.setEnabled(enabled and not operation)
-        devices = state.get("devices", [])
+        self.radio.setEnabled(state.get("controllable", False) and idle)
+        self.refresh.setVisible(enabled)
+        self.refresh.setEnabled(enabled and operation in ("", "status"))
+        devices = state.get("devices", []) if enabled else []
         self.update_devices(devices)
-        if not message:
-            message = {"pair": "Pareando dispositivo…", "radio": "Alterando Bluetooth…",
-                       "list": "Buscando dispositivos próximos…"}.get(operation, "")
-            if not message and not state:
-                message = "Verificando Bluetooth…"
-            elif not message and not state.get("available"):
-                message = "Bluetooth indisponível"
-            elif not message and not enabled:
-                message = "Bluetooth desligado"
-            elif not message and not devices:
-                message = "Coloque o acessório em modo de pareamento e use o botão de busca."
-        self.status.setText(message)
-        self.status.setVisible(bool(message))
-        self.update_action()
+
+        connected = sum(1 for device in devices if device["connected"])
+        caption = {"list": "Procurando dispositivos…", "pair": "Pareando…", "unpair": "Removendo…",
+                   "radio": "Ligando…" if self.bar.bluetooth_target == "On" else "Desligando…"}.get(operation)
+        if caption is None:
+            if not state:
+                caption = "Verificando…"
+            elif not state.get("available"):
+                caption = "Indisponível"
+            elif not enabled:
+                caption = "Desligado"
+            elif connected:
+                caption = f"{connected} conectado" + ("s" if connected > 1 else "")
+            else:
+                caption = "Ligado"
+        self.caption.setText(caption)
+        self.scan_bar.setVisible(operation == "list")
+
+        empty = None
+        if state and not state.get("available"):
+            empty = ("Bluetooth indisponível", "O Windows não encontrou um adaptador Bluetooth ativo.",
+                     "Abrir Configurações", self.open_settings, True)
+        elif state and not enabled:
+            empty = ("Bluetooth desligado", "Ligue para usar fones, caixas de som, mouses e controles.",
+                     "Ligando…" if operation == "radio" else "Ligar Bluetooth", self.toggle_radio,
+                     state.get("controllable", False) and idle)
+        elif state and not devices and operation != "list":
+            empty = ("Nada por perto", "Coloque o acessório em modo de pareamento e procure de novo.",
+                     "Procurar dispositivos", self.scan, operation in ("", "status"))
+        self.placeholder.setVisible(empty is not None)
+        self.devices.setVisible(empty is None)
+        if empty:
+            title, text, label, handler, available = empty
+            self.empty_title.setText(title)
+            self.empty_text.setText(text)
+            self.empty_action.setText(label)
+            self.empty_action.setEnabled(available)
+            self.empty_handler = handler
+        self.show_message()
         self.update_activity()
+        self.resize_to_content()
+
+    def show_message(self):
+        text, kind = self.message
+        color = {"error": self.alert, "success": self.success}.get(kind, self.ink)
+        self.status.setStyleSheet(f"color: {color.name()};")
+        self.status.setText(text)
+        self.status.setVisible(bool(text))
+
+    def run_empty_action(self):
+        if self.empty_handler is not None:
+            self.empty_handler()
 
     def update_devices(self, devices):
         snapshot = {device["id"]: dict(device) for device in devices}
-        if snapshot == self.rows:
+        scanning = self.bar.bluetooth_action == "list"
+        if snapshot == self.rows and scanning == self.rows_scanning:
+            self.devices.viewport().update()
             return
+        self.rows_scanning = scanning
         changed = {key for key, device in snapshot.items()
                    if key not in self.rows or self.device_group(self.rows[key]) != self.device_group(device)}
-        current = self.devices.currentItem()
-        selected = current.data(0, Qt.UserRole) if current is not None else None
         scroll = self.devices.verticalScrollBar()
         offset = scroll.value()
         with QSignalBlocker(self.devices):
             self.devices.clear()
             for group in ("Conectados", "Meus dispositivos", "Outros dispositivos"):
                 members = [device for device in snapshot.values() if self.device_group(device) == group]
-                if not members:
+                if not members and not (group == "Outros dispositivos" and self.bar.bluetooth_action == "list"):
                     continue
                 heading = QTreeWidgetItem(self.devices, [group])
                 heading.setFlags(Qt.ItemIsEnabled)
                 for device in members:
                     item = QTreeWidgetItem(self.devices, [device["name"]])
-                    detail = {"Conectados": "Conectado", "Meus dispositivos": "Pareado",
-                              "Outros dispositivos": "Disponível"}[group]
-                    if device["connected"] and device.get("battery") is not None:
-                        detail += f" · {device['battery']}%"
+                    detail, _color = self.device_detail(device, None)
                     item.setToolTip(0, f"{device['name']} · {detail}")
                     item.setData(0, Qt.AccessibleTextRole, f"{device['name']} · {detail}")
                     item.setData(0, Qt.UserRole, device)
-                    if selected and selected["id"] == device["id"]:
-                        self.devices.setCurrentItem(item)
         scroll.setValue(offset)
         self.rows = snapshot
         self.row_motion.stop()
@@ -11795,17 +13021,18 @@ class BluetoothPopup(ControlGlassPopup):
         self.devices.viewport().update()
 
     def update_activity(self):
-        active = self.isVisible() and self.bar.bluetooth_action in ("list", "pair")
+        active = self.isVisible() and self.bar.bluetooth_action in ("list", "pair", "unpair")
         if active and popup_animations_enabled():
             if self.activity_motion.state() != QVariantAnimation.Running:
                 self.activity_motion.start()
         else:
             self.activity_motion.stop()
-        self.repaint_activity(0.0 if not active else self.activity)
+        self.repaint_activity(self.activity if active else 0.0)
 
     def repaint_activity(self, phase):
         self.activity = phase
         self.refresh.update()
+        self.scan_bar.update()
         self.devices.viewport().update()
 
     def repaint_rows(self, progress):
@@ -11813,10 +13040,12 @@ class BluetoothPopup(ControlGlassPopup):
         self.devices.viewport().update()
 
     def desired_height(self):
-        groups = len({self.device_group(device) for device in self.rows.values()})
-        list_height = max(28, groups * 28 + len(self.rows) * 44)
-        return min(self.max_height, self.layout().sizeHint().height()
-                   - self.devices.sizeHint().height() + list_height)
+        hint = self.layout().sizeHint().height()
+        if self.devices.isHidden():
+            return min(self.max_height, hint)
+        groups = self.devices.topLevelItemCount() - len(self.rows)
+        list_height = max(30, groups * 30 + len(self.rows) * 50)
+        return min(self.max_height, hint - self.devices.sizeHint().height() + list_height)
 
     def open_at(self, align_right):
         super().open_at(align_right)
@@ -11826,28 +13055,54 @@ class BluetoothPopup(ControlGlassPopup):
         self.activity_motion.stop()
         self.row_motion.stop()
         self.entering.clear()
+        self.message_timer.stop()
+        self.message = ("", "info")
+        self.failed.clear()
         super().hideEvent(event)
 
-    def update_action(self, *_args):
-        item = self.devices.currentItem()
-        device = item.data(0, Qt.UserRole) if item else None
-        self.action.setVisible(bool(device))
-        if device:
-            self.action.setText("Abrir no Windows" if device["paired"] else "Parear")
-            self.action.setEnabled(self.bar.bluetooth_action in ("", "list"))
-        self.resize_to_content()
+    def busy(self):
+        return self.bar.bluetooth_action not in ("", "status", "list")
 
-    def activate_device(self, *_args):
-        item = self.devices.currentItem()
-        if item is None or self.bar.bluetooth_action not in ("", "list"):
+    def activate_device(self, item, *_args):
+        # Clique simples e Enter chegam juntos em alguns estilos: um só basta.
+        now = time.monotonic()
+        if item is None or now - self.last_activation < 0.4 or self.busy():
             return
         device = item.data(0, Qt.UserRole)
         if device is None:
             return
-        if device["paired"]:
+        self.last_activation = now
+        if device["paired"] or device["connected"]:
             self.open_settings()
         else:
-            self.bar.query_bluetooth("pair", device["id"])
+            self.pair(device)
+
+    def pair(self, device):
+        self.failed.discard(device["id"])
+        self.bar.query_bluetooth("pair", device["id"])
+
+    def device_menu(self, position):
+        item = self.devices.itemAt(position)
+        device = item.data(0, Qt.UserRole) if item is not None else None
+        if device is None:
+            return
+        menu = QMenu(self)
+        menu.setStyleSheet(MENU_STYLE_LIGHT if surface_uses_dark_ink(self.bar.effective_surface()) else MENU_STYLE)
+        if device["paired"] or device["connected"]:
+            menu.addAction("Abrir nas Configurações", self.open_settings)
+            menu.addSeparator()
+            remove = menu.addAction("Remover dispositivo",
+                                    lambda: self.bar.query_bluetooth("unpair", device["id"]))
+            remove.setEnabled(not self.busy())
+        else:
+            pair = menu.addAction("Parear", lambda: self.pair(device))
+            pair.setEnabled(not self.busy())
+        menu.exec(self.devices.viewport().mapToGlobal(position))
+        menu.deleteLater()
+
+    def scan(self):
+        self.failed.clear()
+        self.bar.query_bluetooth("list")
 
     def toggle_radio(self):
         self.bar.query_bluetooth("radio", "Off" if self.radio.active else "On")
@@ -12084,6 +13339,11 @@ class ControlCenter(ControlGlassPopup):
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setAccessibleName("Volume do sistema")
         self.volume_slider.valueChanged.connect(self.change_volume)
+        # Som de confirmação: ao soltar o controle, ou logo após ajustes pela
+        # roda do mouse, teclado ou clique na trilha (um som por sequência).
+        self.volume_feedback = QTimer(self, singleShot=True, interval=220)
+        self.volume_feedback.timeout.connect(play_volume_feedback)
+        self.volume_slider.sliderReleased.connect(self.volume_feedback.start)
         sound.addLayout(self.slider_row("\ue767", self.volume_slider))
         row = QHBoxLayout()
         row.addWidget(self.button("Saída de áudio", lambda: self.open("ms-settings:sound")))
@@ -12291,6 +13551,8 @@ class ControlCenter(ControlGlassPopup):
 
     def change_volume(self, level):
         self.update_volume(system_volume(level))
+        if not self.volume_slider.isSliderDown():
+            self.volume_feedback.start()
 
     def open(self, target):
         self.hide()
@@ -12659,16 +13921,24 @@ class TopBar(QWidget):
         ))
         self.notes_button.clicked.connect(self.toggle_notes)
         self.notes_button.pending_changed.connect(self.refresh_clock_context)
+        self.downloads = DownloadManager(self)
+        self.downloads.changed.connect(self.refresh_downloads_button)
+        self.downloads.finished.connect(self.download_finished)
+        self.downloads_button = DownloadsButton()
+        self.downloads_button.clicked.connect(self.toggle_downloads)
+        self.downloads_popup = None
         right = self.right_controls = QHBoxLayout()
         right.setSpacing(4)
         right.addStretch()
         right.addWidget(self.tray)
+        right.addWidget(self.downloads_button)
         right.addWidget(self.notes_button)
-        right.addWidget(self.desktop)
         right.addWidget(self.controls)
+        # Mostrar a área de trabalho fica no canto, como no Windows.
+        right.addWidget(self.desktop)
         layout.addLayout(right, 0, 2)
-        self.status_icons = (self.battery_symbol, self.clock, self.tray, self.notes_button,
-                             self.desktop, self.controls)
+        self.status_icons = (self.battery_symbol, self.clock, self.tray, self.downloads_button,
+                             self.notes_button, self.desktop, self.controls)
         for icon in self.status_icons:
             icon.installEventFilter(self)
         self.background_tray = BackgroundTray(self)
@@ -12718,6 +13988,8 @@ class TopBar(QWidget):
                 self.clock.set_active(shown)
             elif watched is self.notes:
                 self.notes_button.set_active(shown)
+            elif watched is self.downloads_popup:
+                self.downloads_button.set_active(shown)
             elif watched is self.background_tray:
                 self.tray.set_active(shown)
             elif watched in (self.control_center, self.network_popup, self.bluetooth_popup):
@@ -12763,6 +14035,27 @@ class TopBar(QWidget):
         if restore:
             self.notes.restore_editor_position(self.notes_editor_position)
             self.notes_editor_position = None
+
+    def toggle_downloads(self):
+        if self.downloads_popup is None:
+            self.downloads_popup = DownloadsPopup(self)
+            self.downloads_popup.installEventFilter(self)
+            self.apply_popup_surface(self.downloads_popup)
+        self.downloads_popup.toggle(self.downloads_button)
+
+    def refresh_downloads_button(self):
+        popup_open = self.downloads_popup is not None and self.downloads_popup.isVisible()
+        if popup_open:
+            self.downloads.unseen = False
+        self.downloads_button.set_state(self.downloads.overall_progress(), self.downloads.unseen)
+        state = self.downloads.current
+        self.downloads_button.setToolTip(
+            f"Baixando vídeo · {state['percent'] or 0:.0f}%" if state is not None
+            else "Baixar vídeos · vídeo novo" if self.downloads.unseen else "Baixar vídeos")
+
+    def download_finished(self, job):
+        if job["state"] == "done" and (self.downloads_popup is None or not self.downloads_popup.isVisible()):
+            play_notification_sound()
 
     def follow_screen(self, screen):
         changed_screen = self.screen is not None and self.screen is not screen
@@ -12826,7 +14119,7 @@ class TopBar(QWidget):
         self.battery_symbol.set_scale(scale)
         for peripheral in self.peripherals:
             peripheral.layout().setSpacing(round(5 * scale))
-        buttons = (self.tray, self.notes_button, self.desktop, self.controls)
+        buttons = (self.tray, self.downloads_button, self.notes_button, self.desktop, self.controls)
         for button in (self.clock, *buttons):
             button.setFixedHeight(round(26 * scale))
             button.setProperty("statusScale", scale)
@@ -12842,7 +14135,9 @@ class TopBar(QWidget):
         if self.background_tray.isVisible():
             self.background_tray.place_at(self.tray)
         for popup, anchor in ((self.calendar, self.clock), (self.notes, self.notes_button),
-                              (self.control_center, self.controls), (self.bluetooth_popup, self.controls)):
+                              (self.downloads_popup, self.downloads_button),
+                              (self.control_center, self.controls), (self.bluetooth_popup, self.controls),
+                              (self.network_popup, self.controls)):
             if popup is not None and popup.isVisible() and not popup.closing:
                 x = anchor.width() // 2 if popup is self.calendar else anchor.width()
                 right = anchor.mapToGlobal(QPoint(x, 0)).x()
@@ -12851,10 +14146,6 @@ class TopBar(QWidget):
                 popup.height_motion.stop()
                 popup.position_at(right)
                 popup.apply_visibility(popup.visibility)
-        if self.network_popup is not None and self.network_popup.isVisible():
-            right = self.controls.mapToGlobal(QPoint(self.controls.width(), 0)).x()
-            place_connection_popup(self.network_popup, self, right, 430)
-            self.network_popup.sync_frost()
 
     def on_screen_metrics_changed(self, *_args):
         if self.screen is not None and isValid(self.screen):
@@ -13107,6 +14398,7 @@ class TopBar(QWidget):
         self.display_peripheral_batteries()
         self.desktop.refresh_icon()
         self.notes_button.refresh_icon()
+        self.downloads_button.refresh_icon()
         controls_icon, painter = status_glyph_canvas(self.controls, 18, 16)
         painter.setPen(QPen(ink, 1.35, Qt.SolidLine, Qt.RoundCap))
         for y, x in ((4, 6), (8, 12), (12, 8)):
@@ -13378,13 +14670,15 @@ class TopBar(QWidget):
         popup.display()
         popup.open_at(align_right)
         self.query_bluetooth("status")
+        # Já procura acessórios novos ao abrir, como o Windows e o macOS fazem.
+        self.query_bluetooth("list")
 
     def query_bluetooth(self, action, value=""):
         if self.bluetooth_action:
-            if action in ("radio", "pair") and self.bluetooth_action == "list":
+            if action in ("radio", "pair", "unpair") and self.bluetooth_action == "list":
                 self.bluetooth_pending = (action, value)
                 self.bluetooth_query.kill()
-            elif action == "list" and self.bluetooth_action == "status":
+            elif self.bluetooth_action == "status":
                 self.bluetooth_pending = (action, value)
             return
         if action in ("status", "list"):
@@ -13439,16 +14733,21 @@ class TopBar(QWidget):
         output = bytes(self.bluetooth_query.readAllStandardOutput())
         self.bluetooth_query.readAllStandardError()
         pending, self.bluetooth_pending = self.bluetooth_pending, None
-        if pending and pending[0] in ("radio", "pair"):
+        if pending and pending[0] in ("radio", "pair", "unpair"):
             self.query_bluetooth(*pending)
             return
-        message = ""
+        message, kind = "", "info"
+        popup = self.bluetooth_popup
+        names = {device["id"]: device["name"] for device in self.bluetooth_snapshot.get("devices", [])}
         try:
             snapshot = json.loads(output) if code == 0 and status == QProcess.NormalExit else None
         except ValueError:
             snapshot = None
         if snapshot is None:
-            message = "O Windows não respondeu à operação Bluetooth."
+            if action != "status":
+                message, kind = "O Windows não respondeu. Tente de novo em instantes.", "error"
+            if action == "pair" and popup is not None:
+                popup.failed.add(target)
         else:
             self.bluetooth_snapshot.update({key: snapshot[key] for key in ("enabled", "available", "controllable")})
             if snapshot["enabled"]:
@@ -13461,17 +14760,25 @@ class TopBar(QWidget):
                     for device in self.bluetooth_snapshot["devices"]:
                         if device["id"] == target:
                             device["paired"] = True
-                message = ("Dispositivo pareado." if paired else
-                           "O Windows não concluiu o pareamento. Tente pelas Configurações.")
+                name = names.get(target, "Dispositivo")
+                if paired:
+                    message, kind = f"{name} pareado.", "success"
+                elif popup is not None:
+                    popup.failed.add(target)
+            elif action == "unpair":
+                name = names.get(target, "Dispositivo")
+                if snapshot["result"] in ("Unpaired", "AlreadyUnpaired"):
+                    self.bluetooth_snapshot["devices"] = [
+                        device for device in self.bluetooth_snapshot["devices"] if device["id"] != target]
+                    message, kind = f"{name} removido.", "success"
+                else:
+                    message, kind = f"Não foi possível remover {name}. Tente pelas Configurações.", "error"
             elif action == "radio" and snapshot["result"] != "Allowed":
-                message = "O Windows não alterou o estado do Bluetooth."
-            elif action == "list" and not any(not device["paired"] and not device["connected"]
-                                             for device in self.bluetooth_snapshot["devices"]):
-                message = "Nenhum dispositivo novo encontrado."
+                message, kind = "O Windows não alterou o Bluetooth. Tente pelas Configurações.", "error"
         if self.control_center is not None and self.control_center.isVisible():
             self.control_center.update_bluetooth_tile()
         if self.bluetooth_popup is not None and self.bluetooth_popup.isVisible():
-            self.bluetooth_popup.display(message)
+            self.bluetooth_popup.display(message or None, kind)
             if pending:
                 self.query_bluetooth(*pending)
 

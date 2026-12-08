@@ -2,6 +2,25 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.0
+
+- **Baixar vídeos** de Instagram, TikTok, Facebook, X, Threads e YouTube pelo novo ícone de download da barra superior, com fila e progresso. A pasta e a qualidade ficam em **Configurações → Downloads**.
+- **Tudo embutido.** O ffmpeg vem no instalador e o componente de download se atualiza sozinho pela fonte oficial, com conferência SHA-256. Não é preciso instalar nada.
+- **Bluetooth redesenhado.** Busca automática, botão **Parear** na linha, **Remover dispositivo** no botão direito, bateria com alerta e telas para Bluetooth desligado ou indisponível.
+- **Wi-Fi redesenhado.** Rede atual em destaque com o sinal, conexão em um clique nas redes salvas e abertas, tela de senha, redes conhecidas e rede oculta em telas próprias.
+- **Calendário.**
+  - Concluir, editar e excluir na própria linha, com **Desfazer**.
+  - Horários passados em cinza.
+  - **Mostrar mais** abre a lista completa do dia.
+  - Duplo clique num dia já começa um compromisso.
+  - Repetição em lista clara.
+- **Central de Controle.** O volume toca um som curto ao ser ajustado, e a Central fica antes do botão da área de trabalho.
+- **Correções.**
+  - Fim do "zoom" dos dias ao criar compromisso.
+  - "Dia todo" funciona sem título.
+  - Painéis de vidro já abrem foscos.
+  - Bateria dos acessórios no padrão da bateria do computador.
+
 ## Novidades da versão 1.5.0
 
 - **Pingo Dock agora é Pingo Desk**, com logo nova no instalador, no ícone e no Gerenciador de Tarefas.
