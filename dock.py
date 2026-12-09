@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.0"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.1"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -1883,9 +1883,14 @@ class BlurBehind(QWidget):
             if self.isVisible():
                 self.hide()
             return
+        resized = rect.size() != self.size()
         if rect != self.geometry():
             self.setGeometry(rect)
         newly_shown = not self.isVisible()
+        if resized:
+            # O Windows 10 às vezes perde o desfoque quando a janela cresce (painel
+            # sem rolagem, campo de cidade abrindo): reaplica no novo tamanho.
+            self.blur_on = False
         hwnd = int(self.winId())
         dpr = self.devicePixelRatioF()
         client = wintypes.RECT()
@@ -8528,6 +8533,17 @@ class ControlGlassPopup(BarPopup):
     def finish_transition(self):
         if self.closing:
             self.hide()
+        elif self.visibility >= 1.0:
+            # Fim da abertura: a janela de desfoque passa de semitransparente para
+            # opaca e o Windows 10 pode descartar o desfoque nessa troca (o fundo
+            # ficava transparente até um clique). Reaplica agora e logo depois.
+            self.refresh_frost()
+            QTimer.singleShot(120, self, self.refresh_frost)
+
+    def refresh_frost(self):
+        if self.frost is not None and self.isVisible() and not self.closing:
+            self.frost.blur_on = False
+            self.sync_frost()
 
     def closeEvent(self, event):
         if self.isVisible() and popup_animations_enabled():
@@ -8545,11 +8561,12 @@ class ControlGlassPopup(BarPopup):
         # logo após aparecer, para o fundo já abrir fosco, sem esperar um clique.
         for delay in (0, 60, 180):
             QTimer.singleShot(delay, self, self.sync_frost)
+        QTimer.singleShot(320, self, self.refresh_frost)  # também sem animação
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if event.type() == QEvent.ActivationChange and self.isVisible():
-            self.sync_frost()
+            self.refresh_frost()
 
     def hideEvent(self, event):
         self.transition.stop()
@@ -13234,6 +13251,191 @@ class ControlButton(QPushButton):
         painter.drawText(rect, align | Qt.AlignVCenter, shown)
 
 
+class _MemoryStatus(ctypes.Structure):
+    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def cpu_times():
+    """(ocioso, total) acumulados do processador, ou None."""
+    idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+    if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    value = lambda t: (t.dwHighDateTime << 32) | t.dwLowDateTime
+    # O tempo de kernel já inclui o ocioso.
+    return value(idle), value(kernel) + value(user)
+
+
+def cpu_percent(before, after):
+    if not before or not after:
+        return None
+    total = after[1] - before[1]
+    if total <= 0:
+        return None
+    return max(0, min(100, round(100 * (1 - (after[0] - before[0]) / total))))
+
+
+def memory_usage():
+    """(usado, total) em bytes, ou None."""
+    status = _MemoryStatus()
+    status.dwLength = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return status.ullTotalPhys - status.ullAvailPhys, status.ullTotalPhys
+
+
+def gigabytes(value):
+    return f"{value / 1024 ** 3:.1f}".replace(".", ",")
+
+
+WEATHER_REFRESH = 20 * 60
+WEATHER_CODES = (
+    ((0,), "Céu limpo", ""), ((1, 2), "Parcialmente nublado", ""), ((3,), "Nublado", ""),
+    ((45, 48), "Neblina", ""), ((51, 53, 55, 56, 57), "Garoa", ""),
+    ((61, 63, 65, 66, 67, 80, 81, 82), "Chuva", ""), ((71, 73, 75, 77, 85, 86), "Neve", ""),
+    ((95, 96, 99), "Tempestade", ""),
+)
+
+
+def weather_description(code):
+    for codes, text, glyph in WEATHER_CODES:
+        if code in codes:
+            return text, glyph
+    return "Tempo instável", ""
+
+
+def parse_place(data):
+    """Primeiro resultado da busca de cidades do Open-Meteo."""
+    for item in (data or {}).get("results") or []:
+        try:
+            name = str(item["name"])
+            latitude, longitude = float(item["latitude"]), float(item["longitude"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        region = item.get("admin1") or item.get("country") or ""
+        return {"name": name, "region": str(region), "latitude": latitude, "longitude": longitude}
+    return None
+
+
+def parse_forecast(data):
+    current = (data or {}).get("current") or {}
+    daily = (data or {}).get("daily") or {}
+    try:
+        temperature = round(float(current["temperature_2m"]))
+        code = int(current["weather_code"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    result = {"temperature": temperature, "code": code, "high": None, "low": None}
+    try:
+        result["high"] = round(float(daily["temperature_2m_max"][0]))
+        result["low"] = round(float(daily["temperature_2m_min"][0]))
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
+    return result
+
+
+def place_search_url(city):
+    from urllib.parse import quote
+    return ("https://geocoding-api.open-meteo.com/v1/search?count=1&language=pt&format=json"
+            f"&name={quote(city)}")
+
+
+def forecast_url(latitude, longitude):
+    return ("https://api.open-meteo.com/v1/forecast?current=temperature_2m,weather_code"
+            "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=auto"
+            f"&latitude={latitude:.3f}&longitude={longitude:.3f}")
+
+
+class WeatherWorker(QObject):
+    """Busca a previsão (Open-Meteo, sem chave) de forma assíncrona, sem travar a interface."""
+    finished = Signal(object, object, str)  # lugar, previsão, erro
+    timeout_ms = 12000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.network = None
+        self.reply = None
+
+    def get(self, url, handler):
+        if self.network is None:
+            from PySide6.QtNetwork import QNetworkAccessManager
+            self.network = QNetworkAccessManager(self)
+        from PySide6.QtCore import QUrl
+        from PySide6.QtNetwork import QNetworkRequest
+        request = QNetworkRequest(QUrl(url))
+        request.setHeader(QNetworkRequest.UserAgentHeader, f"PingoDesk/{APP_VERSION}")
+        request.setTransferTimeout(self.timeout_ms)
+        reply = self.reply = self.network.get(request)
+        reply.finished.connect(lambda: self.received(reply, handler))
+
+    def received(self, reply, handler):
+        reply.deleteLater()
+        if reply is not self.reply:
+            return
+        self.reply = None
+        from PySide6.QtNetwork import QNetworkReply
+        if reply.error() != QNetworkReply.NoError:
+            log(f"clima: {reply.errorString()}")
+            self.finished.emit(None, None, "Sem conexão com o serviço de clima.")
+            return
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8"))
+        except ValueError:
+            data = None
+        handler(data)
+
+    def run(self, city=None, place=None):
+        if city:
+            def found(data):
+                result = parse_place(data)
+                if result is None:
+                    self.finished.emit(None, None, "Cidade não encontrada.")
+                else:
+                    self.run(place=result)
+            self.get(place_search_url(city), found)
+            return
+
+        def forecast(data):
+            result = parse_forecast(data)
+            self.finished.emit(place, result, "" if result else "Previsão indisponível.")
+        self.get(forecast_url(place["latitude"], place["longitude"]), forecast)
+
+
+class UsageMeter(QWidget):
+    """Barra fina de uso (processador, memória) no estilo dos controles."""
+
+    def __init__(self, popup, name):
+        super().__init__(popup)
+        self.popup = popup
+        self.value = 0
+        self.setFixedHeight(6)
+        self.setAccessibleName(name)
+
+    def set_value(self, value):
+        value = max(0, min(100, int(value or 0)))
+        if value != self.value:
+            self.value = value
+            self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        light = surface_uses_dark_ink(self.popup.surface)
+        painter.setBrush(QColor(0, 0, 0, 40) if light else QColor(255, 255, 255, 52))
+        rect = QRectF(self.rect())
+        painter.drawRoundedRect(rect, 3, 3)
+        if self.value:
+            fill = (QColor("#a82731" if light else "#ff918b") if self.value >= 90
+                    else QColor("#1279dc" if light else "#f1f5ff"))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(0, 0, max(6.0, rect.width() * self.value / 100), rect.height()), 3, 3)
+        painter.end()
+
+
 class ControlCenter(ControlGlassPopup):
     """Controles do sistema agrupados em um painel ancorado à barra superior."""
     panel_width = 392
@@ -13322,6 +13524,54 @@ class ControlCenter(ControlGlassPopup):
         network.addLayout(primary)
         network.addLayout(shortcuts)
         self.layout_shortcuts(4)
+
+        performance = self.card("Desempenho", show_heading=False)
+        self.cpu_label = QLabel("—")
+        performance.addLayout(self.caption_row("Processador", self.cpu_label, heading=True))
+        self.cpu_meter = UsageMeter(self, "Uso do processador")
+        performance.addWidget(self.cpu_meter)
+        self.memory_label = QLabel("—")
+        performance.addSpacing(4)
+        performance.addLayout(self.caption_row("Memória", self.memory_label, heading=True))
+        self.memory_meter = UsageMeter(self, "Uso da memória")
+        performance.addWidget(self.memory_meter)
+        self.cpu_sample = cpu_times()
+        self.stats_timer = QTimer(self, interval=1500, timeout=self.update_stats)
+
+        weather = self.card("Clima", show_heading=False)
+        self.weather_place = QLabel()
+        weather.addLayout(self.caption_row("Clima", self.weather_place, heading=True))
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.weather_glyph = QLabel()
+        self.weather_glyph.setObjectName("controlBigGlyph")
+        row.addWidget(self.weather_glyph)
+        self.weather_temperature = QLabel()
+        self.weather_temperature.setObjectName("controlValue")
+        row.addWidget(self.weather_temperature)
+        self.weather_detail = QLabel()
+        self.weather_detail.setObjectName("controlDetail")
+        self.weather_detail.setWordWrap(True)
+        row.addWidget(self.weather_detail, 1)
+        weather.addLayout(row)
+        self.city_input = QLineEdit()
+        self.city_input.setPlaceholderText("Digite a cidade e tecle Enter")
+        self.city_input.setAccessibleName("Cidade do clima")
+        self.city_input.setTextMargins(8, 0, 0, 0)
+        self.city_input.returnPressed.connect(self.search_city)
+        self.city_field = NotesField(self, self.city_input, radius=8)
+        self.city_field.setFixedHeight(30)
+        self.city_field.hide()
+        weather.addWidget(self.city_field)
+        self.city_button = self.button("Definir cidade", self.edit_city)
+        weather.addWidget(self.city_button)
+        self.weather_worker = WeatherWorker(self)
+        self.weather_worker.finished.connect(self.weather_received)
+        self.weather_loading = False
+        self.weather_checked = 0.0
+        self.weather_forecast = None
+        self.weather_error = ""
+
 
         displays = self.card("Tela")
         self.brightness_status = QLabel("Consultando brilho…")
@@ -13413,7 +13663,99 @@ class ControlCenter(ControlGlassPopup):
 
     def hideEvent(self, event):
         self.dismiss_control_tooltip()
+        self.stats_timer.stop()
+        if not self.city_field.isHidden():
+            self.city_field.hide()
         super().hideEvent(event)
+
+    def update_stats(self):
+        sample = cpu_times()
+        percent = cpu_percent(self.cpu_sample, sample)
+        self.cpu_sample = sample
+        if percent is not None:
+            self.cpu_label.setText(f"{percent}%")
+            self.cpu_meter.set_value(percent)
+        memory = memory_usage()
+        if memory:
+            used, total = memory
+            percent = round(100 * used / total) if total else 0
+            self.memory_label.setText(f"{gigabytes(used)} de {gigabytes(total)} GB · {percent}%")
+            self.memory_meter.set_value(percent)
+
+    def weather_config(self):
+        return self.bar.group.cfg if getattr(self.bar, "group", None) is not None else {}
+
+    def show_weather(self):
+        place = self.weather_config().get("weather_place")
+        self.weather_place.setText(place["name"] if place else "")
+        forecast = self.weather_forecast
+        editing = not self.city_field.isHidden()
+        if forecast:
+            text, glyph = weather_description(forecast["code"])
+            self.weather_glyph.setText(glyph)
+            self.weather_temperature.setText(f"{forecast['temperature']}°")
+            if forecast["high"] is not None:
+                text += f"\nMáx. {forecast['high']}° · mín. {forecast['low']}°"
+            self.weather_detail.setText(text)
+        else:
+            self.weather_glyph.setText("")
+            self.weather_temperature.setText("")
+            self.weather_detail.setText(
+                "Buscando a previsão…" if self.weather_loading
+                else self.weather_error or "Defina sua cidade para ver a previsão do tempo.")
+        if self.weather_error and forecast:
+            self.weather_detail.setText(self.weather_detail.text() + f"\n{self.weather_error}")
+        self.weather_glyph.setVisible(bool(forecast))
+        self.weather_temperature.setVisible(bool(forecast))
+        self.city_button.setText("Cancelar" if editing else "Trocar cidade" if place else "Definir cidade")
+
+    def refresh_weather(self, force=False):
+        place = self.weather_config().get("weather_place")
+        if not place or self.weather_loading:
+            self.show_weather()
+            return
+        if force or time.time() - self.weather_checked >= WEATHER_REFRESH:
+            self.weather_loading = True
+            self.weather_worker.run(place=place)
+        self.show_weather()
+
+    def edit_city(self):
+        editing = self.city_field.isHidden()
+        self.city_field.setVisible(editing)
+        if editing:
+            self.city_input.clear()
+            self.city_input.setFocus()
+        self.show_weather()
+        self.resize_to_content()
+
+    def search_city(self):
+        city = self.city_input.text().strip()
+        if not city or self.weather_loading:
+            return
+        self.weather_loading = True
+        self.weather_error = ""
+        self.weather_worker.run(city=city)
+        self.show_weather()
+
+    def weather_received(self, place, forecast, error):
+        if not isValid(self):
+            return
+        self.weather_loading = False
+        self.weather_checked = time.time()
+        self.weather_error = error
+        if place and forecast:
+            cfg = self.weather_config()
+            if cfg.get("weather_place") != place and getattr(self.bar, "group", None) is not None:
+                cfg["weather_place"] = place
+                self.bar.group.save()
+            self.weather_forecast = forecast
+            if not self.city_field.isHidden():
+                self.city_field.hide()
+        elif place is None:  # cidade digitada não encontrada: mantém o campo aberto
+            self.city_input.selectAll()
+        self.show_weather()
+        if self.isVisible():
+            self.resize_to_content()
 
     def layout_shortcuts(self, columns):
         if columns != self.shortcut_columns:
@@ -13481,6 +13823,11 @@ class ControlCenter(ControlGlassPopup):
             QLabel, QPushButton, QComboBox {{ color: {self.ink.name()}; font-size: 12px; }}
             QLabel#controlHeading {{ font-size: 14px; font-weight: 600; }}
             QLabel#controlDetail {{ color: {self.secondary.name()}; font-size: 11px; }}
+            QLabel#controlValue {{ font-size: 24px; font-weight: 600; }}
+            QLabel#controlBigGlyph {{ font-family: "Segoe MDL2 Assets"; font-size: 24px; }}
+            QLineEdit {{ background: transparent; border: none; color: {self.ink.name()};
+                         font-size: 12px; selection-background-color: {CONTROL_ACCENT.name()};
+                         selection-color: white; }}
             QLabel#controlSliderGlyph {{ color: {self.secondary.name()}; font-family: "Segoe MDL2 Assets"; font-size: 12px; }}
             QScrollArea#controlScroll, QWidget#controlContent {{ background: transparent; }}
             QWidget#controlCard {{ background: {card}; border-radius: 13px; }}
@@ -13499,7 +13846,9 @@ class ControlCenter(ControlGlassPopup):
     def desired_height(self):
         self.content.layout().activate()
         margins = self.layout().contentsMargins()
-        return min(self.max_height, self.content.sizeHint().height() + margins.top() + margins.bottom()
+        screen = self.screen() or QApplication.primaryScreen()
+        limit = screen.availableGeometry().height() - 48 if screen is not None else self.max_height
+        return min(limit, self.content.sizeHint().height() + margins.top() + margins.bottom()
                    + self.footer.height() + 1 + 2 * self.layout().spacing())
 
     def apply_visibility(self, progress):
@@ -13511,9 +13860,7 @@ class ControlCenter(ControlGlassPopup):
         self.sync_scrollbar()
 
     def sync_scrollbar(self, *_args):
-        resizing = self.height_motion.state() == QVariantAnimation.Running
-        policy = Qt.ScrollBarAlwaysOff if self.visibility < 1.0 or resizing else Qt.ScrollBarAsNeeded
-        self.scroll.setVerticalScrollBarPolicy(policy)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
 
     def toggle(self, anchor):
         if self.isVisible() and not self.closing:
@@ -13537,6 +13884,9 @@ class ControlCenter(ControlGlassPopup):
         self.refresh_brightness()
         self.bar.query_bluetooth("status")
         self.update_bluetooth_tile()
+        self.update_stats()
+        self.stats_timer.start()
+        self.refresh_weather()
 
     def update_volume(self, state):
         self.volume_slider.setEnabled(state is not None)
@@ -13780,7 +14130,7 @@ class ControlCenter(ControlGlassPopup):
         menu.exec(QCursor.pos())
         menu.deleteLater()
         if self.isVisible():
-            self.place_at_anchor()
+            self.resize_to_content()
             self.sync_frost()
         if self.bar.group is not None:
             self.bar.group.cfg["control_center_hidden"] = [

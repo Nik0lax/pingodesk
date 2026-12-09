@@ -2,6 +2,17 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.1
+
+- **Widgets na Central de Controle.**
+  - **Desempenho:** uso do processador e da memória, atualizado enquanto o painel está aberto.
+  - **Clima:** temperatura, condição e máxima/mínima do dia da cidade escolhida no próprio cartão (Open-Meteo, sem cadastro).
+  - Cada cartão pode ser ocultado em **Personalizar Central de Controle…** (botão direito na barra), como os demais.
+- **Central de Controle sem rolagem:** o painel cresce para mostrar tudo de uma vez.
+- **Fundo sempre fosco.** Os painéis da barra reaplicam o desfoque ao terminar de abrir, ao mudar de tamanho e ao ganhar foco. A Central de Controle não fica mais transparente.
+- **Correção:** "Personalizar Central de Controle…" não dá mais erro ao mostrar ou esconder cartões.
+- **Testes automáticos** em `tests/` para agenda, calendário, Bluetooth, Wi-Fi, downloads e os novos widgets. Rode com `python -m unittest discover -s tests -t .`.
+
 ## Novidades da versão 1.6.0
 
 - **Baixar vídeos** de Instagram, TikTok, Facebook, X, Threads e YouTube pelo novo ícone de download da barra superior, com fila e progresso. A pasta e a qualidade ficam em **Configurações → Downloads**.
