@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.1"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.2"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -1831,13 +1831,32 @@ def control_glass_colors(light):
     return QColor(28, 28, 30, 184), QColor(255, 255, 255, 31)
 
 
-def paint_glass_panel(painter, rect, radius, fill, rim):
-    painter.save()
+def paint_glass_shadow(painter, rect, radius):
     painter.setPen(Qt.NoPen)
     for spread in range(10, 0, -1):
         painter.setBrush(QColor(0, 0, 0, 4 + (10 - spread) // 2))
         shadow = rect.translated(0, 3).adjusted(-spread, -spread, spread, spread)
         painter.drawRoundedRect(shadow, radius + spread, radius + spread)
+
+
+def paint_glass_panel(painter, rect, radius, fill, rim, shadow=None):
+    painter.save()
+    if shadow is None:
+        paint_glass_shadow(painter, rect, radius)
+    else:
+        pixmap, cap = shadow
+        # As pontas conservam os cantos arredondados; só o trecho reto é esticado.
+        scale = pixmap.devicePixelRatio()
+        bounds = rect.adjusted(-10, -10, 10, 13)
+        width, height = pixmap.width(), pixmap.height()
+        source_cap = round(cap * scale)
+        painter.drawPixmap(QRectF(bounds.left(), bounds.top(), cap, bounds.height()), pixmap,
+                           QRectF(0, 0, source_cap, height))
+        painter.drawPixmap(QRectF(bounds.left() + cap, bounds.top(), bounds.width() - cap * 2,
+                                  bounds.height()), pixmap,
+                           QRectF(source_cap, 0, width - source_cap * 2, height))
+        painter.drawPixmap(QRectF(bounds.right() - cap, bounds.top(), cap, bounds.height()), pixmap,
+                           QRectF(width - source_cap, 0, source_cap, height))
     painter.setCompositionMode(QPainter.CompositionMode_Source)
     painter.setBrush(fill)
     painter.setPen(QPen(rim, 1))
@@ -3388,8 +3407,13 @@ class DesktopMenuController(QObject):
         if desktop_menu.desktop_window(wintypes.POINT(x, y)) != (view, icons):
             return
         name, left, top = desktop_menu.monitor_position(x, y)
-        screen = next((screen for screen in QGuiApplication.screens() if screen.name() == name),
-                      QGuiApplication.primaryScreen())
+        screens = QGuiApplication.screens()
+        screen = next((screen for screen in screens if screen.name().casefold() == name.casefold()), None)
+        if screen is None and name:
+            # O Qt pode usar o nome comercial do monitor em vez de DISPLAYn.
+            # No Windows, a origem do monitor é mantida ao aplicar a escala do Qt.
+            native_origin = QPoint(left, top)
+            screen = next((screen for screen in screens if screen.geometry().topLeft() == native_origin), None)
         if screen is None:
             desktop_menu.open_native_menu(*target)
             return
@@ -3666,6 +3690,7 @@ class Dock(QWidget):
         self.reveal = 1.0       # 0 = escondido (auto-ocultar), 1 = visível
         self.last_hover = 0.0
         self.last_state = None
+        self.panel_shadow = None
         self.last_frame = time.monotonic()
         self.motion_enabled = popup_animations_enabled()
         window_genie.release_memory = lambda: schedule_trim(1500)
@@ -4018,8 +4043,8 @@ class Dock(QWidget):
         _, rects = self.layout()
         return sum(1 for r in rects if r.center().x() < x)
 
-    def hit(self, pos: QPointF) -> int | None:
-        panel, rects = self.layout()
+    def hit(self, pos: QPointF, geometry=None) -> int | None:
+        panel, rects = self.layout() if geometry is None else geometry
         if pos.y() > panel.bottom() + 2:
             return None
         for i, r in enumerate(rects):
@@ -4057,7 +4082,8 @@ class Dock(QWidget):
                 self.last_external_window = foreground
         gp = QCursor.pos()
         p = QPointF(self.mapFromGlobal(gp))
-        panel, rects = self.layout()
+        geometry = self.layout()
+        panel, rects = geometry
         top = min([r.top() for r in rects] + [panel.top()])
         inside = self.dragging or (
             panel.left() <= p.x() <= panel.right() and top - 4 <= p.y() <= self.height()
@@ -4066,10 +4092,11 @@ class Dock(QWidget):
         elapsed = min(0.08, now - self.last_frame)
         self.last_frame = now
         if DESKTOP_MODE:
-            inside |= self.track_previews(gp, p, rects, inside, now)
+            inside |= self.track_previews(gp, p, geometry, inside, now)
         if inside:
             self.last_hover = now
 
+        previous = (self.hover, self.mouse_x, self.reveal)
         if not self.menu_open:
             if inside:
                 self.mouse_x = (self.ease_towards(self.mouse_x, p.x(), elapsed, 0.022, 0.1)
@@ -4094,7 +4121,10 @@ class Dock(QWidget):
         else:
             target_reveal = 1.0
         self.reveal = self.ease_towards(self.reveal, target_reveal, elapsed, 0.055, 0.002)
-        self.track_app_label(p, inside, now)
+        if previous != (self.hover, self.mouse_x, self.reveal) and (inside or self.hover > 0.5 or self.blur):
+            geometry = self.layout()
+        index = self.hit(p, geometry) if inside or self.hover > 0.5 else None
+        self.track_app_label(index, inside, now)
         bouncing = any(it.bounce_t0 is not None for it in self.items)
         dots_moving = self.motion_enabled and any(
             isinstance(item, DockItem) and now - item.running_changed_at < 0.16 for item in self.items
@@ -4102,31 +4132,31 @@ class Dock(QWidget):
         state = (
             round(self.hover, 3), round(self.mouse_x, 1), round(self.reveal, 3),
             self.dragging, self.drag_remove, round(self.drag_pos.x()), round(self.drag_pos.y()),
-            self.hit(p) if self.hover > 0.5 else None, self.press_index,
+            index if self.hover > 0.5 else None, self.press_index,
             self.drop_hint, self.banner is not None, self.theme_name,
             self.label_item if self.label_visible else None, dots_moving,
         )
         if bouncing or dots_moving or state != self.last_state:
             self.last_state = state
             self.update()
-            self.sync_blur(self.layout()[0])
+            if self.blur is not None:
+                self.sync_blur(geometry[0])
 
     def ease_towards(self, current, target, elapsed, duration, threshold):
         if not self.motion_enabled or abs(target - current) < threshold:
             return target
         return target + (current - target) * math.exp(-elapsed / duration)
 
-    def track_app_label(self, point, inside, now):
-        index = None
-        if (inside and self.reveal > 0.85 and not self.menu_open and self.preview is None
+    def track_app_label(self, index, inside, now):
+        if not (inside and self.reveal > 0.85 and not self.menu_open and self.preview is None
                 and not self.dragging and self.press_index is None and self.drop_hint is None):
-            index = self.hit(point)
+            index = None
         item = self.items[index] if index is not None and not self.items[index].is_sep else None
         if item is not self.label_item:
             self.label_item, self.label_since = item, now
         self.label_visible = item is not None and now - self.label_since >= 0.34
 
-    def track_previews(self, global_pos, local_pos, rects, inside, now):
+    def track_previews(self, global_pos, local_pos, geometry, inside, now):
         if self.keyboard_item is not None or self.menu_open or self.press_index is not None or self.dragging or self.forced == "hide":
             self.close_previews()
             return False
@@ -4145,7 +4175,7 @@ class Dock(QWidget):
                 if self.preview.geometry().contains(global_pos):
                     self.preview_since = now
                     return True
-        index = self.hit(local_pos) if inside and self.reveal > 0.85 else None
+        index = self.hit(local_pos, geometry) if inside and self.reveal > 0.85 else None
         item = self.items[index] if index is not None else None
         windows = tuple(self.group.app_window_handles.get(item, ()))
         if self.preview is not None:
@@ -4159,7 +4189,7 @@ class Dock(QWidget):
         if candidate is not self.preview_item:
             self.preview_item, self.preview_since = candidate, now
         elif candidate is not None and now - self.preview_since >= 0.45:
-            rect = rects[index]
+            rect = geometry[1][index]
             anchor = self.mapToGlobal(QPoint(round(rect.center().x()), round(rect.top())))
             self.preview = WindowPreviews(self, item, windows, anchor)
             self.update()
@@ -4367,7 +4397,9 @@ class Dock(QWidget):
         pal = self.pal
         glass, rim = control_glass_colors(self.theme_name == "light")
         radius = min(22, max(18, panel.height() * 0.32))
-        paint_glass_panel(p, panel.adjusted(0.5, 0.5, -0.5, -0.5), radius, glass, rim)
+        surface = panel.adjusted(0.5, 0.5, -0.5, -0.5)
+        paint_glass_panel(p, surface, radius, glass, rim,
+                          shadow=self.cached_panel_shadow(surface, radius))
         now = time.monotonic()
 
         # destaque do ícone que vai receber os arquivos arrastados
@@ -4443,6 +4475,25 @@ class Dock(QWidget):
             self.banner_rect = self.draw_label(p, self.banner["text"], panel.center().x(),
                                                panel.top() - 10, accent=self.banner["action"] is not None)
         p.end()
+
+    def cached_panel_shadow(self, rect, radius):
+        cap = math.ceil(radius) + 12
+        if rect.width() + 20 <= cap * 2:
+            return None
+        scale = self.devicePixelRatioF()
+        key = (rect.height(), radius, scale)
+        if self.panel_shadow is None or self.panel_shadow[0] != key:
+            width = cap * 2 + 2
+            height = rect.height() + 23
+            pixmap = QPixmap(math.ceil(width * scale), math.ceil(height * scale))
+            pixmap.setDevicePixelRatio(scale)
+            pixmap.fill(Qt.transparent)
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.Antialiasing)
+            paint_glass_shadow(painter, QRectF(10, 10, width - 20, rect.height()), radius)
+            painter.end()
+            self.panel_shadow = key, pixmap
+        return self.panel_shadow[1], cap
 
     @staticmethod
     def square_app_icon(item, pixmap):
@@ -6987,12 +7038,17 @@ class WifiCheckBox(QCheckBox):
                          Qt.AlignLeft | Qt.AlignVCenter, self.text())
 
 
-def place_connection_popup(popup, bar, align_right, height, width=320):
-    area = bar.controls.screen().availableGeometry()
+def connection_popup_space(bar, area):
     bar_top = bar.mapToGlobal(QPoint()).y()
     bar_bottom = bar.mapToGlobal(QPoint(0, bar.height())).y()
     below = max(area.top(), bar_bottom + 7)
     above = min(area.bottom() + 1, bar_top - 7)
+    return below, above, bar_top, bar_bottom
+
+
+def place_connection_popup(popup, bar, align_right, height, width=320):
+    area = bar.controls.screen().availableGeometry()
+    below, above, bar_top, bar_bottom = connection_popup_space(bar, area)
     room_below = area.bottom() + 1 - below
     room_above = above - area.top()
     opens_below = room_below >= height or room_below >= room_above
@@ -8419,6 +8475,7 @@ class ControlGlassPopup(BarPopup):
     shadow_inset = 10
     opening_scale = 0.94
     opening_shift = 7
+    retry_open_frost = True
 
     def __init__(self, bar, flags=Qt.Popup):
         super().__init__(bar, flags)
@@ -8533,12 +8590,13 @@ class ControlGlassPopup(BarPopup):
     def finish_transition(self):
         if self.closing:
             self.hide()
-        elif self.visibility >= 1.0:
+        elif self.visibility >= 1.0 and (self.retry_open_frost or not WINDOWS_11_OR_LATER):
             # Fim da abertura: a janela de desfoque passa de semitransparente para
             # opaca e o Windows 10 pode descartar o desfoque nessa troca (o fundo
             # ficava transparente até um clique). Reaplica agora e logo depois.
             self.refresh_frost()
-            QTimer.singleShot(120, self, self.refresh_frost)
+            if self.retry_open_frost:
+                QTimer.singleShot(120, self, self.refresh_frost)
 
     def refresh_frost(self):
         if self.frost is not None and self.isVisible() and not self.closing:
@@ -8557,6 +8615,8 @@ class ControlGlassPopup(BarPopup):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if not self.retry_open_frost:
+            return
         # O Windows só aceita o desfoque depois que a janela existe de fato: refaz
         # logo após aparecer, para o fundo já abrir fosco, sem esperar um clique.
         for delay in (0, 60, 180):
@@ -8565,7 +8625,7 @@ class ControlGlassPopup(BarPopup):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.ActivationChange and self.isVisible():
+        if self.retry_open_frost and event.type() == QEvent.ActivationChange and self.isVisible():
             self.refresh_frost()
 
     def hideEvent(self, event):
@@ -13440,7 +13500,9 @@ class ControlCenter(ControlGlassPopup):
     """Controles do sistema agrupados em um painel ancorado à barra superior."""
     panel_width = 392
     max_height = 780
-    opening_scale = 0.95
+    # Mantém o deslizamento e a opacidade sem relayout dos cartões a cada quadro.
+    opening_scale = 1.0
+    retry_open_frost = False
 
     def __init__(self, bar):
         super().__init__(bar)
@@ -13450,8 +13512,13 @@ class ControlCenter(ControlGlassPopup):
         self.tooltip = PanelTooltip(self)
         self.sections = {}
         self.shortcut_buttons = []
+        self.compact_layout = False
+        self.screen_room = self.max_height
+        self.styled_surface = None
+        self.open_refresh_pending = False
         self.anchor = None
         self.brightness_rows = {}
+        self.brightness_snapshot = None
         self.pending_brightness = {}
         self.power_query = QProcess(self)
         self.power_query.finished.connect(self.show_power_plans)
@@ -13487,7 +13554,7 @@ class ControlCenter(ControlGlassPopup):
         root.addWidget(scroll)
 
         network = self.card("Conectividade", show_heading=False, cluster=True)
-        primary = QGridLayout()
+        primary = self.primary = QGridLayout()
         primary.setSpacing(8)
         primary.setColumnStretch(0, 1)
         primary.setColumnStretch(1, 1)
@@ -13576,10 +13643,16 @@ class ControlCenter(ControlGlassPopup):
         displays = self.card("Tela")
         self.brightness_status = QLabel("Consultando brilho…")
         self.brightness_status.setWordWrap(True)
-        displays.addWidget(self.brightness_status)
+        brightness = QWidget()
+        brightness.setMinimumHeight(37)
+        brightness_content = QVBoxLayout(brightness)
+        brightness_content.setContentsMargins(0, 0, 0, 0)
+        brightness_content.setSpacing(0)
+        brightness_content.addWidget(self.brightness_status)
         self.brightness_layout = QVBoxLayout()
         self.brightness_layout.setSpacing(5)
-        displays.addLayout(self.brightness_layout)
+        brightness_content.addLayout(self.brightness_layout)
+        displays.addWidget(brightness)
         displays.addWidget(self.button("Configurações de tela", lambda: self.open("ms-settings:display")))
 
         sound = self.card("Som", show_heading=False)
@@ -13755,7 +13828,7 @@ class ControlCenter(ControlGlassPopup):
             self.city_input.selectAll()
         self.show_weather()
         if self.isVisible():
-            self.resize_to_content()
+            self.sync_content_size()
 
     def layout_shortcuts(self, columns):
         if columns != self.shortcut_columns:
@@ -13809,6 +13882,9 @@ class ControlCenter(ControlGlassPopup):
         return ControlButton(self, label, action)
 
     def apply_surface(self, surface):
+        if surface == self.styled_surface:
+            return
+        self.styled_surface = surface
         super().apply_surface(surface)
         self.power_plans.apply_surface(surface)
         self.keyboard_layout.apply_surface(surface)
@@ -13844,23 +13920,75 @@ class ControlCenter(ControlGlassPopup):
         """)
 
     def desired_height(self):
-        self.content.layout().activate()
+        self.content.ensurePolished()
+        self.cards.activate()
         margins = self.layout().contentsMargins()
-        screen = self.screen() or QApplication.primaryScreen()
-        limit = screen.availableGeometry().height() - 48 if screen is not None else self.max_height
-        return min(limit, self.content.sizeHint().height() + margins.top() + margins.bottom()
-                   + self.footer.height() + 1 + 2 * self.layout().spacing())
+        width = min(self.panel_width, self.bar.controls.screen().availableGeometry().width())
+        width -= margins.left() + margins.right()
+        height = self.cards.totalHeightForWidth(max(1, width))
+        if height < 0:
+            height = self.cards.sizeHint().height()
+        return (height + margins.top() + margins.bottom()
+                + self.footer.height() + 1 + 2 * self.layout().spacing())
 
-    def apply_visibility(self, progress):
-        if progress < 1.0:
-            if self.tooltip_target is not None:
-                self.dismiss_control_tooltip()
-            self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        super().apply_visibility(progress)
+    def set_compact_layout(self, compact):
+        if self.compact_layout == compact:
+            return
+        self.compact_layout = compact
+        root = self.layout()
+        root.setContentsMargins(*((18, 8, 18, 18) if compact else (22, 12, 22, 23)))
+        root.setSpacing(4 if compact else 6)
+        self.cards.setSpacing(4 if compact else 8)
+        self.primary.setSpacing(5 if compact else 8)
+        self.shortcuts.setSpacing(4 if compact else 6)
+        for name, frame in self.sections.items():
+            layout = frame.layout()
+            if name == "Conectividade":
+                layout.setSpacing(5 if compact else 8)
+            else:
+                layout.setContentsMargins(*((8, 3, 8, 3) if compact else (9, 6, 9, 7)))
+                layout.setSpacing(2 if compact else 4)
+        for button in self.findChildren(ControlButton):
+            heights = {"tile": (50, 44), "shortcut": (47, 40)}
+            button.setFixedHeight(heights.get(button.kind, (30, 26))[int(compact)])
+        for selector in (self.power_plans, self.keyboard_layout):
+            selector.setFixedHeight(26 if compact else 30)
+        self.content.updateGeometry()
+
+    def position_at(self, align_right):
+        area = self.bar.controls.screen().availableGeometry()
+        below, above, _, _ = connection_popup_space(self.bar, area)
+        self.screen_room = max(1, area.bottom() + 1 - below, above - area.top())
+        self.set_compact_layout(self.screen_room < 850)
+        if not self.compact_layout and self.desired_height() > self.screen_room:
+            self.set_compact_layout(True)
+        width = min(self.panel_width, area.width())
+        margins = self.layout().contentsMargins()
+        minimum_grid = 4 * max(button.shortcut_width() for button in self.shortcut_buttons)
+        minimum_grid += self.shortcuts.horizontalSpacing() * 3
+        self.layout_shortcuts(4 if width - margins.left() - margins.right() >= minimum_grid else 2)
+        super().position_at(align_right)
+        self.disable_native_frame()
         self.sync_scrollbar()
 
+    def resize_to_content(self):
+        if self.transition.state() == QVariantAnimation.Running:
+            return
+        if self.isVisible() and not self.compact_layout and self.desired_height() > self.screen_room:
+            self.set_compact_layout(True)
+        super().resize_to_content()
+        self.sync_scrollbar()
+
+    def apply_visibility(self, progress):
+        if progress < 1.0 and self.tooltip_target is not None:
+            self.dismiss_control_tooltip()
+        super().apply_visibility(progress)
+
     def sync_scrollbar(self, *_args):
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        overflow = self.target_rect.isValid() and self.desired_height() > self.target_rect.height()
+        policy = Qt.ScrollBarAsNeeded if overflow else Qt.ScrollBarAlwaysOff
+        if self.scroll.verticalScrollBarPolicy() != policy:
+            self.scroll.setVerticalScrollBarPolicy(policy)
 
     def toggle(self, anchor):
         if self.isVisible() and not self.closing:
@@ -13868,24 +13996,32 @@ class ControlCenter(ControlGlassPopup):
             return
         self.anchor = anchor
         self.bar.apply_popup_surface(self)
-        width = min(self.panel_width, anchor.screen().availableGeometry().width())
-        margins = self.layout().contentsMargins()
-        minimum_grid = 4 * max(button.shortcut_width() for button in self.shortcut_buttons)
-        minimum_grid += self.shortcuts.horizontalSpacing() * 3
-        self.layout_shortcuts(4 if width - margins.left() - margins.right() >= minimum_grid else 2)
         self.update_wifi_tile()
-        self.update_night_light_tile()
-        self.bar.refresh_wifi_status()
-        self.update_volume(system_volume())
-        self.update_keyboard_layouts()
-        self.refresh_power_plans()
+        self.update_bluetooth_tile()
+        self.show_weather()
+        self.open_refresh_pending = True
         right = anchor.mapToGlobal(QPoint(anchor.width(), 0)).x()
         self.open_at(right)
-        self.refresh_brightness()
-        self.bar.query_bluetooth("status")
-        self.update_bluetooth_tile()
+        if self.transition.state() != QVariantAnimation.Running:
+            QTimer.singleShot(0, self, self.refresh_after_open)
+
+    def finish_transition(self):
+        super().finish_transition()
+        self.refresh_after_open()
+
+    def refresh_after_open(self):
+        if not self.open_refresh_pending or not self.isVisible() or self.closing:
+            return
+        self.open_refresh_pending = False
+        self.update_night_light_tile()
+        self.update_volume(system_volume())
+        self.update_keyboard_layouts()
         self.update_stats()
         self.stats_timer.start()
+        self.bar.refresh_wifi_status()
+        self.refresh_power_plans()
+        self.refresh_brightness()
+        self.bar.query_bluetooth("status")
         self.refresh_weather()
 
     def update_volume(self, state):
@@ -14051,15 +14187,17 @@ class ControlCenter(ControlGlassPopup):
             rows = json.loads(bytes(self.brightness_query.readAllStandardOutput())) if not code else []
         except ValueError:
             rows = []
+        snapshot = [(entry["InstanceName"], int(entry["CurrentBrightness"])) for entry in rows]
+        if snapshot == self.brightness_snapshot and self.brightness_status.isHidden() == bool(rows):
+            return
+        self.brightness_snapshot = snapshot
         for widget in self.brightness_rows.values():
             self.brightness_layout.removeWidget(widget)
             widget.deleteLater()
         self.brightness_rows.clear()
         self.brightness_status.setVisible(not rows)
         self.brightness_status.setText("Brilho direto indisponível para esta tela.")
-        for index, entry in enumerate(rows, 1):
-            monitor = entry["InstanceName"]
-            value = int(entry["CurrentBrightness"])
+        for index, (monitor, value) in enumerate(snapshot, 1):
             widget = QWidget()
             layout = QVBoxLayout(widget)
             layout.setContentsMargins(0, 0, 0, 0)
@@ -14078,7 +14216,10 @@ class ControlCenter(ControlGlassPopup):
         QTimer.singleShot(0, self, self.sync_content_size)
 
     def sync_content_size(self):
-        self.resize_to_content()
+        # Consultas assíncronas podem substituir mensagens provisórias por
+        # controles mais baixos. Mantenha o painel estável até a próxima abertura.
+        if self.desired_height() > self.target_rect.height():
+            self.resize_to_content()
 
     def queue_brightness(self, monitor, label, level):
         label.setText(f"{level}%")
@@ -14117,7 +14258,9 @@ class ControlCenter(ControlGlassPopup):
         cfg = self.bar.group.cfg if self.bar.group is not None else {}
         hidden = cfg.get("control_center_hidden") or []
         for name, card in self.sections.items():
-            card.setVisible(name not in hidden)
+            hide = name in hidden
+            if card.isHidden() != hide:
+                card.setHidden(hide)
 
     def edit_sections(self):
         menu = QMenu(self)
@@ -14510,8 +14653,6 @@ class TopBar(QWidget):
     def place(self, geometry):
         if not self.appbar_registered:
             self.setGeometry(geometry.x(), geometry.y(), geometry.width(), self.bar_height)
-        elif self.height() != self.bar_height:
-            self.resize(self.width(), self.bar_height)
         if self.work_area_enabled:
             self.appbar_timer.start()
         self.layout().activate()
@@ -14574,6 +14715,10 @@ class TopBar(QWidget):
         r = data.rect
         if not align_with_hidden_taskbar:
             visual_top = r.top
+        else:
+            # A reserva do Explorer pode ser mais alta que a barra na escala
+            # escolhida. O fundo do Pingo precisa cobrir até onde as janelas começam.
+            height = r.bottom - visual_top
         self.appbar_position = requested
         self.appbar_native_visible = native_visible
         self.appbar_rect = (r.left, visual_top, r.right, visual_top + height)

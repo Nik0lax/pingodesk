@@ -2,6 +2,13 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.2
+
+- **Dock mais fluido.** A ampliação dos ícones reaproveita os cálculos de posição e a sombra do painel.
+- **Central de Controle responsiva.** O painel usa um layout compacto em telas baixas e mantém o tamanho estável durante a abertura. As consultas ao Windows rodam depois da transição.
+- **Menu do desktop no monitor certo.** O clique direito abre o menu no monitor em que foi feito, inclusive com escalas diferentes.
+- **Barra superior sem fresta.** O fundo da barra cobre a área reservada pelo Windows até a borda dos aplicativos maximizados.
+
 ## Novidades da versão 1.6.1
 
 - **Widgets na Central de Controle.**

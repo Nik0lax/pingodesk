@@ -6,5 +6,6 @@
 
 ## Otimização
 
+- Neste notebook, trate baixo consumo de CPU e memória e boa resposta em PCs de baixo desempenho como requisitos em toda alteração. Priorize inicialização rápida, quadros estáveis e trabalho fora do caminho de interação, sem perder funcionalidades.
 - Toda otimização deve preservar as funcionalidades existentes e seus comportamentos esperados. Reduzir o consumo de recursos não justifica desativar, remover ou limitar um recurso que já funciona.
 - Valide os fluxos afetados antes de concluir a mudança. Se houver um compromisso inevitável entre desempenho e funcionalidade, consulte o usuário antes de alterar o comportamento.
