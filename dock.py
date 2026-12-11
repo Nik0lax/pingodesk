@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.2"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.3"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -255,6 +255,7 @@ _proto(user32.GetForegroundWindow, HWND)
 _proto(user32.GetWindowRect, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.RECT))
 _proto(user32.GetClientRect, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.RECT))
 _proto(user32.MonitorFromWindow, wintypes.HMONITOR, HWND, wintypes.DWORD)
+_proto(user32.MonitorFromPoint, wintypes.HMONITOR, wintypes.POINT, wintypes.DWORD)
 _proto(user32.GetMonitorInfoW, wintypes.BOOL, wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
 _proto(user32.keybd_event, None, wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t)
 _proto(dwmapi.DwmGetWindowAttribute, ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
@@ -673,6 +674,23 @@ OVERLAY_TITLES = {
 }
 
 
+def is_capture_layer(hwnd, pid: int) -> bool:
+    """Camada de captura de tela (cobre a tela, mas não é um app em tela cheia)."""
+    return window_title(hwnd) in OVERLAY_TITLES or process_name(pid) in SCREENSHOT_TOOLS
+
+
+def covers_like_fullscreen(hwnd, rect, monitor_rect) -> bool:
+    """Ocupa o monitor inteiro como vídeo, jogo ou F11. Vale também para janelas
+    maximizadas sem borda; janelas maximizadas comuns (com barra de título) não."""
+    if not _covers(rect, monitor_rect, tol=2):
+        return False
+    has_caption = user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION
+    if user32.IsZoomed(hwnd) and has_caption:
+        return False
+    # Transparente (layered) cobrindo a tela = seleção de print ou efeito visual.
+    return not user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED
+
+
 def is_overlay(hwnd, pid: int) -> bool:
     """Camadas temporárias por cima de tudo (captura de tela, seletores etc.).
     Vídeos e jogos em tela cheia não ficam 'sempre por cima'; essas camadas sim."""
@@ -681,6 +699,29 @@ def is_overlay(hwnd, pid: int) -> bool:
     if window_title(hwnd) in OVERLAY_TITLES:
         return True
     return process_name(pid) in SCREENSHOT_TOOLS
+
+
+def foreground_fullscreen(monitor, monitor_rect, own_pid: int) -> int | None:
+    """Janela em primeiro plano em tela cheia neste monitor. Players, apresentações
+    e jogos costumam abrir a tela cheia numa janela com dono, sem título ou de
+    ferramenta, que a lista de apps (is_app_window) ignora."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return None
+    pid = window_pid(hwnd)
+    if pid == own_pid or window_class(hwnd) in SHELL_CLASSES:
+        return None
+    if user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor:
+        return None
+    cloaked = ctypes.c_int(0)
+    dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+    if cloaked.value:
+        return None
+    rect = wintypes.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    if covers_like_fullscreen(hwnd, rect, monitor_rect) and not is_capture_layer(hwnd, pid):
+        return hwnd
+    return None
 
 
 def cover_state(own_hwnd: int) -> tuple[str | None, int | None]:
@@ -703,26 +744,26 @@ def cover_state(own_hwnd: int) -> tuple[str | None, int | None]:
 
     user32.EnumWindows(WNDENUMPROC(callback), 0)
 
+    fg = foreground_fullscreen(monitor, info.rcMonitor, own_pid)
+    if fg:
+        return "fullscreen", fg
+
     state, cause = None, None
     for hwnd in candidates:
         pid = window_pid(hwnd)
         if hwnd == own_hwnd or pid == own_pid or user32.IsIconic(hwnd):
             continue
-        if is_overlay(hwnd, pid):
-            continue
         if user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor:
             continue
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        zoomed = bool(user32.IsZoomed(hwnd))
-        has_caption = user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION
-        covers_monitor = _covers(rect, info.rcMonitor) and not zoomed and not has_caption
-        # Janela transparente (layered) sem borda cobrindo a tela = camada de seleção
-        # de print ou efeito visual; vídeos e jogos em tela cheia são opacos.
-        if covers_monitor and user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED:
-            continue
-        if covers_monitor:
+        # Jogos, apresentações e alguns players ficam "sempre por cima" em tela
+        # cheia: contam como tela cheia, menos as camadas de captura de tela.
+        if covers_like_fullscreen(hwnd, rect, info.rcMonitor) and not is_capture_layer(hwnd, pid):
             return "fullscreen", hwnd
+        if is_overlay(hwnd, pid):
+            continue
+        zoomed = bool(user32.IsZoomed(hwnd))
         if state is None and (zoomed or _covers(rect, info.rcWork, tol=2)):
             state, cause = "maximized", hwnd
     return state, cause
@@ -4346,7 +4387,13 @@ class Dock(QWidget):
 
     def check_cover(self) -> None:
         if self.menu_open:
-            return
+            # Se o menu/diálogo já fechou sem desmarcar (erro ou janela que não
+            # abriu), o dock não pode ficar preso na tela por cima da tela cheia.
+            launcher = getattr(self, "start_launcher", None)
+            if (QApplication.activePopupWidget() or QApplication.activeModalWidget()
+                    or (launcher is not None and launcher.isVisible())):
+                return
+            self.menu_open = False
         state, cause = cover_state(int(self.winId()))
         if state != self.cover:
             fg = user32.GetForegroundWindow()
@@ -14337,7 +14384,9 @@ class TopBar(QWidget):
         self.bar_height = self.base_height
         self.scale_metrics = None
         self.work_area_enabled = False
+        self.work_area_restore = {}
         self.appbar_registered = False
+        self.appbar_refused = False
         self.appbar_rect = None
         self.appbar_position = None
         self.native_taskbar_visible = None
@@ -14681,6 +14730,13 @@ class TopBar(QWidget):
         if not self.appbar_registered:
             self.appbar_registered = bool(shell32.SHAppBarMessage(ABM_NEW, ctypes.byref(data)))
             if not self.appbar_registered:
+                # Recusado = o Windows ainda tem um registro antigo desta janela.
+                shell32.SHAppBarMessage(ABM_REMOVE, ctypes.byref(data))
+                self.appbar_registered = bool(shell32.SHAppBarMessage(ABM_NEW, ctypes.byref(data)))
+            if self.appbar_registered or not self.appbar_refused:
+                log(f"barra superior: registro de appbar {'aceito' if self.appbar_registered else 'recusado'}")
+            self.appbar_refused = not self.appbar_registered
+            if not self.appbar_registered:
                 self.appbar_timer.start(750)
                 return
         monitor = user32.MonitorFromWindow(data.window, MONITOR_DEFAULTTONEAREST)
@@ -14709,10 +14765,13 @@ class TopBar(QWidget):
                 self.appbar_native_visible = native_visible
                 QTimer.singleShot(150, self.fit_overlapping_windows)
             return
+        asked = (data.rect.left, data.rect.top, data.rect.right, data.rect.bottom)
         if not shell32.SHAppBarMessage(ABM_SETPOS, ctypes.byref(data)):
+            log(f"barra superior: reserva {asked} recusada")
             self.appbar_timer.start(750)
             return
         r = data.rect
+        log(f"barra superior: reserva pedida {asked}, aceita {(r.left, r.top, r.right, r.bottom)}")
         if not align_with_hidden_taskbar:
             visual_top = r.top
         else:
@@ -14726,7 +14785,68 @@ class TopBar(QWidget):
                             SWP_NOACTIVATE | 0x0004)
         self.sync_surface()
         self.reposition_bound_panels()
+        self.ensure_work_area()
         QTimer.singleShot(150, self.fit_overlapping_windows)
+
+    def bar_monitor_info(self):
+        monitor = user32.MonitorFromWindow(int(self.winId()), MONITOR_DEFAULTTONEAREST)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        return info if user32.GetMonitorInfoW(monitor, ctypes.byref(info)) else None
+
+    @staticmethod
+    def monitor_areas():
+        """(retângulo do monitor, área de trabalho) de cada monitor, em pixels físicos."""
+        areas = []
+
+        def collect(handle, _dc, _rect, _param):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+                areas.append((info.rcMonitor, info.rcWork))
+            return True
+
+        callback = MONITORENUMPROC(collect)
+        user32.EnumDisplayMonitors(None, None, callback, 0)
+        return areas
+
+    def ensure_work_area(self):
+        """Com a barra de tarefas do Explorer escondida pelo Pingo, o Windows continua
+        reservando o espaço dela embaixo e não aplica a reserva da barra superior:
+        janelas maximizadas ficavam sob a barra e acima de uma faixa vazia. Cada
+        monitor passa a usar a tela inteira, menos a barra superior no monitor dela."""
+        if not self.appbar_rect or not self.isVisible():
+            return
+        native = explorer_taskbar()
+        if native and user32.IsWindowVisible(native):
+            return  # com a barra nativa à vista, o Explorer cuida das reservas
+        bar = self.bar_monitor_info()
+        bar_origin = (bar.rcMonitor.left, bar.rcMonitor.top) if bar is not None else None
+        changed = False
+        for monitor, work in self.monitor_areas():
+            origin = (monitor.left, monitor.top)
+            top = self.appbar_rect[3] if origin == bar_origin else monitor.top
+            wanted = (monitor.left, top, monitor.right, monitor.bottom)
+            current = (work.left, work.top, work.right, work.bottom)
+            if current == wanted:
+                continue
+            self.work_area_restore.setdefault(origin, current)
+            area = wintypes.RECT(*wanted)
+            # Sem aviso de mudança: o Explorer recalcularia e desfaria o ajuste.
+            if user32.SystemParametersInfoW(0x002F, 0, ctypes.byref(area), 0):  # SPI_SETWORKAREA
+                log(f"área de trabalho do monitor em {origin}: {current} -> {wanted}")
+                changed = True
+        if changed:
+            QTimer.singleShot(150, self.fit_overlapping_windows)
+
+    def restore_work_area(self):
+        """Devolve a cada monitor a área de trabalho original ao fechar."""
+        restore, self.work_area_restore = self.work_area_restore, {}
+        for monitor, _work in self.monitor_areas():
+            original = restore.get((monitor.left, monitor.top))
+            if original is not None:
+                area = wintypes.RECT(*original)
+                user32.SystemParametersInfoW(0x002F, 0, ctypes.byref(area), 0x02)
 
     def fit_overlapping_windows(self):
         if self.appbar_rect is None or not self.isVisible():
@@ -14770,6 +14890,7 @@ class TopBar(QWidget):
         self.fullscreen_timer.stop()
         self.work_area_enabled = False
         self.unregister_appbar()
+        self.restore_work_area()
 
     def unregister_appbar(self):
         if self.appbar_registered:
@@ -14788,9 +14909,10 @@ class TopBar(QWidget):
                 if host:
                     host.ensure_receiver()
                 if self.work_area_enabled:
-                    self.appbar_registered = False
-                    self.appbar_rect = None
-                    self.appbar_position = None
+                    # O aviso também chega sem o Explorer ter reiniciado (ex.: ao sair
+                    # de tela cheia). Desfaz o registro antes de refazer, senão o
+                    # Windows recusa o novo e a barra para de reservar espaço.
+                    self.unregister_appbar()
                     self.appbar_timer.start()
             elif msg.message == 0x0218 and msg.wParam in (0x07, 0x12):  # WM_POWERBROADCAST / resume
                 host = self.background_tray.host
@@ -14816,14 +14938,9 @@ class TopBar(QWidget):
         monitor = user32.MonitorFromWindow(int(self.winId()), MONITOR_DEFAULTTONEAREST)
         info = MONITORINFO()
         info.cbSize = ctypes.sizeof(info)
-        rect = wintypes.RECT()
-        fullscreen = (
-            user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == monitor
-            and not user32.IsZoomed(hwnd) and is_app_window(hwnd)
-            and not user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED
-            and user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION != WS_CAPTION
-            and user32.GetMonitorInfoW(monitor, ctypes.byref(info))
-            and user32.GetWindowRect(hwnd, ctypes.byref(rect)) and _covers(rect, info.rcMonitor, tol=2)
+        fullscreen = bool(
+            user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+            and foreground_fullscreen(monitor, info.rcMonitor, os.getpid())
         )
         if fullscreen and self.isVisible():
             self.reset_tray_session()
@@ -14831,6 +14948,8 @@ class TopBar(QWidget):
         elif not fullscreen:
             if not self.isVisible():
                 self.show()
+            if not native_visible:
+                self.ensure_work_area()
             if self.appbar_native_visible == native_visible and user32.IsZoomed(hwnd):
                 self.fit_window_under_bar(hwnd)
 

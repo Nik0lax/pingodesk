@@ -2,6 +2,13 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.3
+
+- **Tela cheia sem a barra e o dock por cima.** O dock e a barra superior se escondem também em players, apresentações e jogos que abrem a tela cheia numa janela secundária, sem título ou "sempre por cima".
+- **Fim da faixa da barra de tarefas nativa.** Com o Pingo Desk ativo, o espaço que o Windows reservava embaixo some em todos os monitores. Janelas maximizadas vão até o fim da tela e começam logo abaixo da barra superior. Ao fechar o Pingo, as áreas originais voltam.
+- **Correção:** depois de sair de uma tela cheia, a barra superior às vezes parava de reservar seu espaço e as janelas maximizadas ficavam por baixo dela.
+- **Correção:** o dock não fica mais preso na tela se um menu ou diálogo fechar com erro.
+
 ## Novidades da versão 1.6.2
 
 - **Dock mais fluido.** A ampliação dos ícones reaproveita os cálculos de posição e a sombra do painel.
