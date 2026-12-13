@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.3"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.4"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -6689,8 +6689,9 @@ _proto(wlanapi.WlanGetAvailableNetworkList, wintypes.DWORD, wintypes.HANDLE, cty
        wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
 _proto(wlanapi.WlanConnect, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
        ctypes.c_void_p, ctypes.c_void_p)
-_proto(wlanapi.WlanSaveTemporaryProfile, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
-       wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, ctypes.c_void_p)
+_proto(wlanapi.WlanSetProfile, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
+       wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.BOOL, ctypes.c_void_p,
+       ctypes.POINTER(wintypes.DWORD))
 _proto(wlanapi.WlanGetProfileList, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
 _proto(wlanapi.WlanDeleteProfile, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_p,
@@ -6702,6 +6703,7 @@ _proto(wlanapi.WlanSetInterface, wintypes.DWORD, wintypes.HANDLE, ctypes.c_void_
        wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p)
 WLAN_RADIO_STATE_OPCODE = 4
 WLAN_RADIO_ON, WLAN_RADIO_OFF = 1, 2
+WLAN_PROFILE_USER = 2
 
 
 class WlanInterfaceInfo(ctypes.Structure):
@@ -9371,6 +9373,7 @@ class NetworkPopup(ControlGlassPopup):
             self.open_hidden_network()
             return
         self.hidden_join = False
+        self.auto_connect.setChecked(True)
         options = self.join_options()
         if options is None:
             self.open_system_connections()
@@ -9551,9 +9554,8 @@ class NetworkPopup(ControlGlassPopup):
             guid, ssid = interfaces[0], name.encode("utf-8")
         else:
             guid, ssid, *_ = self.network_details[name]
-        save_profile = not saved_profile and self.auto_connect.isChecked()
         profile = saved_profile or temporary_wifi_profile(
-            name, ssid, auth, cipher, password, save_profile, hidden=self.hidden_join
+            name, ssid, auth, cipher, password, self.auto_connect.isChecked(), hidden=self.hidden_join
         )
         params = WlanConnectionParameters(0 if saved_profile else 1, profile, None, None, 1, 0)
         result = wlanapi.WlanConnect(handle, guid, ctypes.byref(params), None)
@@ -9567,7 +9569,7 @@ class NetworkPopup(ControlGlassPopup):
                 self.notify(message, "error")
             return
         self.failed_network = None
-        self.connection_attempt = (handle, guid, name, save_profile, time.monotonic() + 22)
+        self.connection_attempt = (handle, guid, name, None if saved_profile else profile, time.monotonic() + 22)
         self.set_join_status(f"Conectando a {name}…")
         self.set_busy(True)
         self.connection_timer.start()
@@ -9585,16 +9587,24 @@ class NetworkPopup(ControlGlassPopup):
             self.bar.refresh_status()
 
     def finish_connection(self, connected):
-        handle, guid, name, save_profile, _ = self.connection_attempt
+        handle, guid, name, profile_xml, _ = self.connection_attempt
         save_error = 0
-        if connected and save_profile:
-            save_error = wlanapi.WlanSaveTemporaryProfile(handle, guid, name, None, 2 | 0x20000, False, None)
+        if connected and profile_xml:
+            reason = wintypes.DWORD()
+            save_error = wlanapi.WlanSetProfile(
+                handle, guid, WLAN_PROFILE_USER, profile_xml, None, False, None, ctypes.byref(reason)
+            )
         self.close_connection_attempt()
         self.set_busy(False)
         if connected:
+            if profile_xml and not save_error:
+                self.network_details = available_wifi_details()
+                self.render_networks()
             self.show_network_list()
-            self.notify(f"Conectado a {name}." + (" A conexão automática não foi salva." if save_error else ""),
-                        "success")
+            if save_error:
+                self.notify(f"Conectado a {name}, mas o Windows não salvou a rede ({save_error}).", "error")
+            else:
+                self.notify(f"Conectado a {name}.", "success")
             return
         self.failed_network = name
         if self.page is self.join_form:

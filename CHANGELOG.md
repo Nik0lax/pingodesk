@@ -2,6 +2,10 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.4
+
+- **Wi-Fi:** o Windows salva a senha após a primeira conexão bem-sucedida pelo Pingo Desk. A opção **Conectar automaticamente** controla apenas a reconexão automática.
+
 ## Novidades da versão 1.6.3
 
 - **Tela cheia sem a barra e o dock por cima.** O dock e a barra superior se escondem também em players, apresentações e jogos que abrem a tela cheia numa janela secundária, sem título ou "sempre por cima".

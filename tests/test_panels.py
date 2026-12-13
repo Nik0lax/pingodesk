@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock, patch
 
 from tests.support import Bar, dock, empty_agenda, today
 from PySide6.QtCore import Qt
@@ -70,6 +71,26 @@ class WifiTests(unittest.TestCase):
         self.assertEqual(dock.wifi_signal_words(50), "sinal bom")
         self.assertEqual(dock.wifi_signal_words(10), "sinal fraco")
         self.assertEqual(dock.wifi_signal_words(None), "")
+
+    def test_first_connection_saves_profile_in_manual_and_automatic_modes(self):
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                xml = dock.temporary_wifi_profile(
+                    "Teste", b"Teste", "WPA2PSK", "AES", "senha-ficticia", automatic
+                )
+                self.assertIn(f"<connectionMode>{'auto' if automatic else 'manual'}</connectionMode>", xml)
+                popup = Mock(connection_attempt=(1, bytes(16), "Teste", xml, 0))
+                with patch.object(dock.wlanapi, "WlanSetProfile", return_value=0) as save, \
+                        patch.object(dock, "available_wifi_details", return_value={}):
+                    dock.NetworkPopup.finish_connection(popup, True)
+                self.assertEqual(save.call_args.args[:6], (1, bytes(16), dock.WLAN_PROFILE_USER, xml, None, False))
+                popup.notify.assert_called_once_with("Conectado a Teste.", "success")
+
+    def test_failed_connection_does_not_save_profile(self):
+        popup = Mock(connection_attempt=(1, bytes(16), "Teste", "profile", 0))
+        with patch.object(dock.wlanapi, "WlanSetProfile") as save:
+            dock.NetworkPopup.finish_connection(popup, False)
+        save.assert_not_called()
 
 
 class DownloaderTests(unittest.TestCase):
