@@ -2,6 +2,12 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.5
+
+- O Pingo Desk ajusta janelas que abrem ou voltam para trás da barra superior, inclusive diálogos e janelas sem bordas. O ajuste também funciona em segundo plano e após sair da tela cheia.
+- Durante o arraste, o Pingo aguarda a soltura do botão do mouse. Janelas redimensionáveis que ultrapassariam o limite inferior são ajustadas à área disponível.
+- A correção se aplica ao monitor da barra. Jogos, vídeos e apresentações em tela cheia continuam usando a tela inteira.
+
 ## Novidades da versão 1.6.4
 
 - **Wi-Fi:** o Windows salva a senha após a primeira conexão bem-sucedida pelo Pingo Desk. A opção **Conectar automaticamente** controla apenas a reconexão automática.

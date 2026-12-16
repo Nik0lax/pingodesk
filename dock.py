@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.4"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.5"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -14377,6 +14377,14 @@ def top_bar_monitor_scale(screen, preference="auto"):
     return round(min(1.30, max(0.95, 1.0 + adjustment)), 3)
 
 
+WINDOW_EVENT = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, HWND,
+                                  wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+_proto(user32.SetWinEventHook, wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+       wintypes.HMODULE, WINDOW_EVENT, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+_proto(user32.UnhookWinEvent, wintypes.BOOL, wintypes.HANDLE)
+WS_THICKFRAME = 0x00040000
+
+
 class TopBar(QWidget):
     base_height = 30
 
@@ -14413,6 +14421,11 @@ class TopBar(QWidget):
         self.work_area_deadline = 0.0
         self.explorer_restart = user32.RegisterWindowMessageW("TaskbarCreated")
         self.appbar_timer = QTimer(self, singleShot=True, interval=60, timeout=self.reserve_work_area)
+        self.window_hooks = []
+        self.pending_windows = set()
+        self.fit_attempts = {}
+        self.window_event = WINDOW_EVENT(self.queue_window)
+        self.fit_timer = QTimer(self, singleShot=True, interval=90, timeout=self.flush_windows)
         self.fullscreen_timer = QTimer(self, interval=250, timeout=self.follow_fullscreen)
         selected = group.cfg.get("top_bar_style") if group is not None else None
         self.surface = selected if selected in dict(TOP_BAR_SURFACES) else "dock"
@@ -14724,6 +14737,28 @@ class TopBar(QWidget):
         QApplication.instance().aboutToQuit.connect(self.release_work_area)
         self.appbar_timer.start(350)
         self.fullscreen_timer.start()
+        # SHOW e LOCATIONCHANGE, fora do processo, ignorando o próprio Pingo.
+        if not self.window_hooks:
+            for event in (0x8002, 0x800B):
+                hook = user32.SetWinEventHook(event, event, None, self.window_event, 0, 0, 2)
+                if hook:
+                    self.window_hooks.append(hook)
+                else:
+                    log(f"barra superior: evento {event} indisponível")
+
+    def queue_window(self, _hook, _event, hwnd, obj, child, _thread, _time):
+        if hwnd and not obj and not child and self.work_area_enabled and self.isVisible():
+            self.pending_windows.add(hwnd)
+            if not self.fit_timer.isActive():
+                self.fit_timer.start()
+
+    def flush_windows(self):
+        if user32.GetAsyncKeyState(1) & 0x8000:
+            self.fit_timer.start()
+            return
+        windows, self.pending_windows = self.pending_windows, set()
+        for hwnd in windows:
+            self.fit_window_under_bar(hwnd)
 
     def appbar_data(self):
         return AppBarData(ctypes.sizeof(AppBarData), int(self.winId()), APPBAR_CALLBACK, ABE_TOP)
@@ -14864,33 +14899,74 @@ class TopBar(QWidget):
         native = explorer_taskbar()
         if bool(native and user32.IsWindowVisible(native)) != self.appbar_native_visible:
             return
-        for hwnd, pid in app_windows():
-            if pid != os.getpid():
-                self.fit_window_under_bar(hwnd)
+        def collect(hwnd, _param):
+            if user32.IsWindowVisible(hwnd):
+                self.pending_windows.add(hwnd)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(collect), 0)
+        self.flush_windows()
 
     def fit_window_under_bar(self, hwnd):
-        if not self.appbar_rect or not self.isVisible() or user32.IsIconic(hwnd):
+        if (not self.appbar_rect or not self.isVisible() or not user32.IsWindowVisible(hwnd)
+                or user32.IsIconic(hwnd)):
             return
-        monitor = user32.MonitorFromWindow(int(self.winId()), MONITOR_DEFAULTTONEAREST)
-        if user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor:
-            return
-        maximized = bool(user32.IsZoomed(hwnd))
-        if not maximized and user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION != WS_CAPTION:
+        style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
+        if style & 0x40000000:  # WS_CHILD
             return
         left, top, right, bottom = self.appbar_rect
         outer, frame = wintypes.RECT(), wintypes.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(outer)):
+        if (not user32.GetWindowRect(hwnd, ctypes.byref(outer)) or outer.top >= bottom
+                or outer.bottom <= top or outer.right <= left or outer.left >= right):
             return
         if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(frame), ctypes.sizeof(frame)) != 0:
             frame = outer
-        if frame.top >= bottom - 1 or frame.bottom <= top or frame.right <= left or frame.left >= right:
+        if frame.top >= bottom or frame.bottom <= top or frame.right <= left or frame.left >= right:
             return
+        pid = window_pid(hwnd)
+        cls = window_class(hwnd)
+        if pid == os.getpid() or cls in SHELL_CLASSES or cls in {"#32768", "tooltips_class32"}:
+            return
+        ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        caption = style & WS_CAPTION == WS_CAPTION
+        maximized = bool(user32.IsZoomed(hwnd))
+        resizable = bool(style & WS_THICKFRAME)
+        if ex & 0x08000000 or (ex & WS_EX_TOOLWINDOW and not caption):
+            return  # WS_EX_NOACTIVATE, menus e sobreposições
+        if not (caption or maximized or resizable or cls == "#32770"):
+            if ex & WS_EX_LAYERED or not user32.GetWindowTextLengthW(hwnd) or user32.GetWindow(hwnd, GW_OWNER):
+                return
+        bar = self.bar_monitor_info()
+        if not bar or user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != user32.MonitorFromWindow(
+                int(self.winId()), MONITOR_DEFAULTTONEAREST):
+            return
+        if covers_like_fullscreen(hwnd, outer, bar.rcMonitor) or is_capture_layer(hwnd, pid):
+            return
+        cloaked = ctypes.c_int()
+        dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if cloaked.value:
+            return
+        # Limita tentativas se o aplicativo insistir em restaurar sua posição.
+        now = time.monotonic()
+        last, count = self.fit_attempts.get(hwnd, (0, 0))
+        if now - last >= 2:
+            last, count = now, 0
+        if count >= 4:
+            return
+        if len(self.fit_attempts) >= 256:
+            self.fit_attempts = {h: v for h, v in self.fit_attempts.items() if now - v[0] < 2}
+        self.fit_attempts[hwnd] = (last, count + 1)
         offset = bottom - frame.top
-        height = outer.bottom - outer.top - offset
+        height = outer.bottom - outer.top
+        if maximized:
+            height -= offset
+        elif resizable:
+            height -= max(0, frame.bottom + offset - bar.rcWork.bottom)
         if height <= 0:
             return
-        flags = SWP_NOACTIVATE | 0x0004  # SWP_NOZORDER
-        if not maximized:
+        # ASYNCWINDOWPOS evita bloquear a interface se o outro processo travar.
+        flags = SWP_NOACTIVATE | 0x0004 | 0x4000
+        if height == outer.bottom - outer.top:
             flags |= SWP_NOSIZE
         user32.SetWindowPos(hwnd, None, outer.left, outer.top + offset,
                             outer.right - outer.left, height, flags)
@@ -14898,6 +14974,12 @@ class TopBar(QWidget):
     def release_work_area(self):
         self.appbar_timer.stop()
         self.fullscreen_timer.stop()
+        for hook in self.window_hooks:
+            user32.UnhookWinEvent(hook)
+        self.window_hooks.clear()
+        self.fit_timer.stop()
+        self.pending_windows.clear()
+        self.fit_attempts.clear()
         self.work_area_enabled = False
         self.unregister_appbar()
         self.restore_work_area()
@@ -14958,9 +15040,10 @@ class TopBar(QWidget):
         elif not fullscreen:
             if not self.isVisible():
                 self.show()
+                QTimer.singleShot(150, self.fit_overlapping_windows)
             if not native_visible:
                 self.ensure_work_area()
-            if self.appbar_native_visible == native_visible and user32.IsZoomed(hwnd):
+            if self.appbar_native_visible == native_visible and not user32.GetAsyncKeyState(1) & 0x8000:
                 self.fit_window_under_bar(hwnd)
 
     def add_surface_menu(self, menu, style):
