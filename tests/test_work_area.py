@@ -107,3 +107,57 @@ class WorkAreaTests(unittest.TestCase):
         with patch.object(dock, "is_capture_layer", return_value=True):
             self.fit()
         self.user.SetWindowPos.assert_not_called()
+
+class RemoteDesktopTests(unittest.TestCase):
+    def setUp(self):
+        self.user = Mock()
+        self.user.IsIconic.return_value = False
+        self.user.GetAncestor.return_value = 42
+        self.user.GetWindowLongPtrW.return_value = 0x160A0100
+        self.user.GetWindowRect.side_effect = self.get_rect
+        self.bounds = dock.wintypes.RECT(0, 0, 1920, 1080)
+        self.rect = (0, 0, 1920, 1080)
+        change = patch.multiple(dock, user32=self.user, window_class=lambda h: "TscShellContainerClass")
+        change.start()
+        self.addCleanup(change.stop)
+
+    def get_rect(self, hwnd, ptr):
+        ptr._obj.left, ptr._obj.top, ptr._obj.right, ptr._obj.bottom = self.rect
+        return True
+
+    def test_visible_remote_session_without_focus(self):
+        self.assertEqual(dock.visible_rdp_fullscreen(self.bounds), 42)
+        self.user.GetForegroundWindow.assert_not_called()
+        self.user.GetAncestor.assert_called_once_with(self.user.WindowFromPoint.return_value, 2)
+
+    def test_windowed_or_minimized(self):
+        self.rect = (0, 38, 1920, 1080)
+        self.assertIsNone(dock.visible_rdp_fullscreen(self.bounds))
+        self.rect = (0, 0, 1920, 1080)
+        self.user.GetWindowLongPtrW.return_value = 0x16CF0100
+        self.assertIsNone(dock.visible_rdp_fullscreen(self.bounds))
+        self.user.GetWindowLongPtrW.return_value = 0x160A0100
+        self.user.IsIconic.return_value = True
+        self.assertIsNone(dock.visible_rdp_fullscreen(self.bounds))
+
+    def test_monitor_replaced_during_fullscreen(self):
+        bar = Mock()
+        bar.winId.return_value = 99
+        bar.screen = None
+        bar.isVisible.return_value = True
+        with patch.object(dock, "foreground_fullscreen", return_value=42), patch.object(dock, "log"):
+            dock.TopBar.follow_fullscreen(bar)
+        bar.follow_screen.assert_called_once_with(bar.group.top_bar_screen.return_value)
+        bar.hide.assert_called_once()
+        self.user.ShowWindow.assert_called_once_with(99, 0)
+
+    def test_return_to_windowed(self):
+        bar = Mock()
+        bar.winId.return_value = 99
+        bar.isVisible.return_value = False
+        self.user.GetForegroundWindow.return_value = 42
+        self.rect = (100, 100, 800, 600)
+        with patch.object(dock, "isValid", return_value=True), patch.object(dock, "window_pid", return_value=-1), \
+                patch.object(dock, "foreground_fullscreen", return_value=None), patch.object(dock, "QTimer"):
+            dock.TopBar.follow_fullscreen(bar)
+        bar.show.assert_called_once()

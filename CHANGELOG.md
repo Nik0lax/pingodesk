@@ -2,6 +2,10 @@
 
 As versões até a 1.4.14 foram publicadas com o nome **Pingo Dock**.
 
+## Novidades da versão 1.6.6
+
+- A barra superior se esconde durante a tela cheia da Conexão de Área de Trabalho Remota, inclusive quando o foco passa para a faixa da conexão ou para outro monitor. A barra também recupera a referência do monitor quando o Windows troca a tela após a reconexão.
+
 ## Novidades da versão 1.6.5
 
 - O Pingo Desk ajusta janelas que abrem ou voltam para trás da barra superior, inclusive diálogos e janelas sem bordas. O ajuste também funciona em segundo plano e após sair da tela cheia.

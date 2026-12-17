@@ -132,7 +132,7 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "PingoDesk"     # nome técnico: executável, pastas, registro
 APP_TITLE = "Pingo Desk"   # nome que aparece para o usuário
-APP_VERSION = "1.6.5"  # o build.py lê daqui a versão do instalador
+APP_VERSION = "1.6.6"  # o build.py lê daqui a versão do instalador
 FROZEN = getattr(sys, "frozen", False)  # rodando como PingoDesk.exe (instalado)
 APP_DIR = Path(__file__).resolve().parent
 DEV_MODE = not FROZEN and os.environ.get("PINGODOCK_DEV") == "1"
@@ -289,6 +289,7 @@ _proto(user32.FindWindowW, HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
 _proto(user32.FindWindowExW, HWND, HWND, HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
 _proto(user32.GetDlgItem, HWND, HWND, ctypes.c_int)
 _proto(user32.GetCursorPos, wintypes.BOOL, ctypes.POINTER(wintypes.POINT))
+_proto(user32.GetAncestor, HWND, HWND, wintypes.UINT)
 _proto(user32.WindowFromPoint, HWND, wintypes.POINT)
 _proto(user32.GetAsyncKeyState, ctypes.c_short, ctypes.c_int)
 _proto(user32.ShowWindowAsync, wintypes.BOOL, HWND, ctypes.c_int)
@@ -701,6 +702,22 @@ def is_overlay(hwnd, pid: int) -> bool:
     return process_name(pid) in SCREENSHOT_TOOLS
 
 
+def visible_rdp_fullscreen(bounds):
+    """O foco pode estar na faixa de conexão ou em outro monitor. Consulte a
+    janela visível abaixo da faixa, sem enumerar aplicativos a cada ciclo."""
+    point = wintypes.POINT((bounds.left + bounds.right) // 2,
+                           bounds.top + (bounds.bottom - bounds.top) // 5)
+    child = user32.WindowFromPoint(point)
+    hwnd = user32.GetAncestor(child, 2) if child else None  # GA_ROOT
+    if not hwnd or window_class(hwnd) != "TscShellContainerClass":
+        return None
+    rect = wintypes.RECT()
+    if (user32.IsIconic(hwnd) or not user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            or user32.GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == WS_CAPTION):
+        return None
+    return hwnd if _covers(rect, bounds, tol=2) else None
+
+
 def foreground_fullscreen(monitor, monitor_rect, own_pid: int) -> int | None:
     """Janela em primeiro plano em tela cheia neste monitor. Players, apresentações
     e jogos costumam abrir a tela cheia numa janela com dono, sem título ou de
@@ -744,7 +761,7 @@ def cover_state(own_hwnd: int) -> tuple[str | None, int | None]:
 
     user32.EnumWindows(WNDENUMPROC(callback), 0)
 
-    fg = foreground_fullscreen(monitor, info.rcMonitor, own_pid)
+    fg = foreground_fullscreen(monitor, info.rcMonitor, own_pid) or visible_rdp_fullscreen(info.rcMonitor)
     if fg:
         return "fullscreen", fg
 
@@ -14925,7 +14942,7 @@ class TopBar(QWidget):
             return
         pid = window_pid(hwnd)
         cls = window_class(hwnd)
-        if pid == os.getpid() or cls in SHELL_CLASSES or cls in {"#32768", "tooltips_class32"}:
+        if pid == os.getpid() or cls in SHELL_CLASSES or cls in {"#32768", "tooltips_class32", "BBarWindowClass"}:
             return
         ex = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         caption = style & WS_CAPTION == WS_CAPTION
@@ -15018,26 +15035,35 @@ class TopBar(QWidget):
 
     def follow_fullscreen(self):
         if self.screen is None or not isValid(self.screen):
-            return
+            # O Qt pode substituir QScreen sem emitir screenRemoved ao retomar.
+            replacement = self.group.top_bar_screen() if self.group is not None else None
+            if replacement is None:
+                return
+            self.follow_screen(replacement)
+            log("barra superior: monitor religado após troca de QScreen")
         native = explorer_taskbar()
         native_visible = bool(native and user32.IsWindowVisible(native))
         if native_visible != self.native_taskbar_visible:
             self.native_taskbar_visible = native_visible
             self.appbar_timer.start(60)
         hwnd = user32.GetForegroundWindow()
-        if not hwnd or window_pid(hwnd) == os.getpid():
-            return
         monitor = user32.MonitorFromWindow(int(self.winId()), MONITOR_DEFAULTTONEAREST)
         info = MONITORINFO()
         info.cbSize = ctypes.sizeof(info)
-        fullscreen = bool(
-            user32.GetMonitorInfoW(monitor, ctypes.byref(info))
-            and foreground_fullscreen(monitor, info.rcMonitor, os.getpid())
-        )
-        if fullscreen and self.isVisible():
-            self.reset_tray_session()
-            self.hide()
-        elif not fullscreen:
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return
+        fullscreen = (foreground_fullscreen(monitor, info.rcMonitor, os.getpid())
+                      or visible_rdp_fullscreen(info.rcMonitor))
+        if not fullscreen and (not hwnd or window_pid(hwnd) == os.getpid()):
+            return
+        if fullscreen:
+            if self.isVisible():
+                self.reset_tray_session()
+                self.hide()
+            # O Explorer pode reexibir a AppBar nativa sem mudar o estado do Qt.
+            if user32.IsWindowVisible(int(self.winId())):
+                user32.ShowWindow(int(self.winId()), 0)  # SW_HIDE
+        else:
             if not self.isVisible():
                 self.show()
                 QTimer.singleShot(150, self.fit_overlapping_windows)
